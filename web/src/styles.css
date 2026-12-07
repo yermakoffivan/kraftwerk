@@ -301,6 +301,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .cm-func-link, .cm-func-link span { cursor: pointer; }
 .cm-func-link:hover, .cm-func-link:hover span { text-decoration: underline; }
 .d-cmt { color: var(--comment); }
+.d-arg { color: var(--type); opacity: 0.9; }
 .d-label { color: var(--label); font-weight: 600; }
 .d-func-head { color: var(--comment); }
 .d-sep { color: var(--border); }

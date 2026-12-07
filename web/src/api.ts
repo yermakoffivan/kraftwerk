@@ -35,6 +35,8 @@ export interface Insn {
   kind: 'other' | 'jump' | 'cjump' | 'call' | 'ret' | 'ijump' | 'icall' | 'invalid' | 'trap' | 'data';
   target?: Hex; targetName?: string; ref?: Hex; refName?: string;
   label?: string; comment?: string;
+  /** The call argument this instruction sets ("dwShareMode = FILE_SHARE_READ"). */
+  argNote?: string;
   /** Demangled forms of targetName, refName and label (C++ names only). */
   targetDemangled?: string; refDemangled?: string; labelDemangled?: string;
 }

@@ -22,7 +22,8 @@ interface Cfg { addr: string; name: string; truncated: boolean; resolved?: boole
 function layoutInput(cfg: Cfg): LayoutBlock[] {
   return cfg.blocks.map((b) => ({
     addr: b.addr,
-    chars: Math.max(0, ...b.insns.map((i) => 13 + i.text.length + (i.comment ? i.comment.length + 4 : 0))),
+    chars: Math.max(0, ...b.insns.map((i) => 13 + i.text.length + (i.comment ? i.comment.length + 4 : 0) +
+                                     (i.argNote ? i.argNote.length + 4 : 0))),
     lines: b.insns.length,
     succs: b.succs,
   }));
@@ -117,6 +118,7 @@ const GraphBlock = memo(function GraphBlock({ n, b, isCur, dim, cursorHex, comme
               <Operands insn={x} onFollow={(a) => navigate(a)} />
               <CveBubble addr={x.addr} marks={cveMarks.get(big(x.addr))} />
               {c && <span className="d-cmt">{'  ; '}{c}</span>}
+              {x.argNote && <span className="d-arg" title="argument of the next call">{c ? '  · ' : '  ; '}{x.argNote}</span>}
             </div>
           );
         })}

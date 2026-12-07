@@ -1,0 +1,43 @@
+# Typed call arguments in the disassembly (ArgNotes.cpp): the instruction
+# that sets each argument of a call with a prototype is named after the
+# parameter; constants through the parameter's constant set, strings,
+# NULL. Win64 (registers and stack slots), SysV x86-64, i386 (pushes) and
+# AAPCS64.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/imports.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:SetEvent,hypot,ResetEvent,CreateFileW,printf,CreateProcessW
+# RUN: kraftwerk-server %t.exe --tool=disassemble --tool-args='{"addr":"open_file","count":10}' | FileCheck %s --check-prefix=WIN
+# WIN: mov qword ptr [rsp+0x30], 0x00    ; hTemplateFile = NULL
+# WIN: mov dword ptr [rsp+0x28], 0x80    ; dwFlagsAndAttributes = FILE_ATTRIBUTE_NORMAL
+# WIN: mov dword ptr [rsp+0x20], 0x03    ; dwCreationDisposition = OPEN_EXISTING
+# WIN: mov edx, 0x80000000    ; dwDesiredAccess = GENERIC_READ
+# WIN: mov r8d, 0x01    ; dwShareMode = FILE_SHARE_READ
+# WIN: xor r9d, r9d    ; lpSecurityAttributes = NULL
+# WIN: call qword ptr [0x{{[0-9a-f]+}}]    ; __imp_KERNEL32.dll!CreateFileW
+# RUN: kraftwerk-server %t.exe --tool=disassemble --tool-args='{"addr":"spawn","count":45}' | FileCheck %s --check-prefix=SPAWN
+# SPAWN: movups xmmword ptr [rsp+0x30], xmm0    ; lpEnvironment (LPVOID), lpCurrentDirectory (LPCWSTR)
+# SPAWN: ; bInheritHandles = FALSE
+# SPAWN: xor ecx, ecx    ; lpApplicationName = NULL
+# RUN: kraftwerk-server %t.exe --tool=disassemble --tool-args='{"addr":"say","count":5}' | FileCheck %s --check-prefix=FORMAT
+# FORMAT: ; Format = "%d\n"
+
+# RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/argnotes.c -o %t64.so
+# RUN: kraftwerk-server %t64.so --tool=disassemble --tool-args='{"addr":"map_it","count":12}' | FileCheck %s --check-prefix=SYSV
+# SYSV-DAG: ; len = 4096
+# SYSV-DAG: ; addr = NULL
+# SYSV-DAG: ; prot = PROT_READ | PROT_WRITE
+# SYSV-DAG: ; flags = MAP_PRIVATE | MAP_ANON
+# SYSV-DAG: ; fd = -1
+# RUN: kraftwerk-server %t64.so --tool=disassemble --tool-args='{"addr":"open_it","count":4}' | FileCheck %s --check-prefix=SYSVOPEN
+# SYSVOPEN-DAG: ; file = "/etc/passwd"
+# SYSVOPEN-DAG: ; oflag = O_RDWR | O_CREAT
+
+# RUN: clang --target=i386-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/argnotes.c -o %t32.so
+# RUN: kraftwerk-server %t32.so --tool=disassemble --tool-args='{"addr":"open_it","count":10}' | FileCheck %s --check-prefix=I386
+# I386: push 0x42    ; oflag = O_RDWR | O_CREAT
+# I386: push eax    ; file (const char *)
+
+# RUN: clang --target=aarch64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/argnotes.c -o %ta64.so
+# RUN: kraftwerk-server %ta64.so --tool=disassemble --tool-args='{"addr":"map_it","count":12}' | FileCheck %s --check-prefix=A64
+# A64: mov x0, xzr    ; addr = NULL
+# A64: mov w2, #3    ; prot = PROT_READ | PROT_WRITE
+# A64: mov w4, #-1    ; fd = -1

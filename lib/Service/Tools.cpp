@@ -5,6 +5,7 @@
 #include "kraftwerk/Service/CVE.h"
 #include "kraftwerk/Service/SourceLayout.h"
 #include <set>
+#include "kraftwerk/Service/ArgNotes.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/TypeLibrary.h"
 
@@ -168,8 +169,13 @@ std::string disasmLines(ToolContext &ctx, uint64_t addr, unsigned count,
   auto comments = ctx.session.comments();
   std::string out;
   llvm::raw_string_ostream os(out);
-  for (const Insn &in : before ? ctx.session.listingBefore(addr, count)
-                               : ctx.session.listing(addr, count)) {
+  std::vector<Insn> listing = before ? ctx.session.listingBefore(addr, count)
+                                     : ctx.session.listing(addr, count);
+  std::vector<const Insn *> seq;
+  for (const Insn &in : listing)
+    seq.push_back(&in);
+  std::map<uint64_t, std::string> args = callArgumentNotes(ctx.session, seq);
+  for (const Insn &in : listing) {
     std::string label = ctx.session.nameAt(in.addr);
     if (!label.empty())
       os << label << ":\n";
@@ -187,6 +193,8 @@ std::string disasmLines(ToolContext &ctx, uint64_t addr, unsigned count,
     auto c = comments.find(in.addr);
     if (c != comments.end())
       note += (note.empty() ? "" : "; ") + c->second;
+    if (auto an = args.find(in.addr); an != args.end())
+      note += (note.empty() ? "" : "; ") + an->second;
     if (!note.empty())
       os << "    ; " << note;
     os << "\n";

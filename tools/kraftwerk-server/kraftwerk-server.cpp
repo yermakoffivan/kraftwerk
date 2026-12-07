@@ -49,6 +49,7 @@
 #include <unistd.h>
 #endif
 #include "llvm/Demangle/Demangle.h"
+#include "kraftwerk/Service/ArgNotes.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/TypeLibrary.h"
 
@@ -234,7 +235,8 @@ json::Object demangledNames(const json::Object &lift) {
 }
 
 json::Value insnJson(Session &s, const Insn &in,
-                     const std::map<uint64_t, std::string> &comments) {
+                     const std::map<uint64_t, std::string> &comments,
+                     const std::map<uint64_t, std::string> *argNotes = nullptr) {
   static const char *kinds[] = {"other", "jump",  "cjump", "call",
                                 "ret",   "ijump", "icall", "invalid", "trap", "data"};
   json::Object o{{"addr", hex(in.addr)},
@@ -264,6 +266,10 @@ json::Value insnJson(Session &s, const Insn &in,
     putDemangled(o, "labelDemangled", label);
     o["label"] = std::move(label);
   }
+  // The call argument this instruction sets (ArgNotes.h).
+  if (argNotes)
+    if (auto an = argNotes->find(in.addr); an != argNotes->end())
+      o["argNote"] = an->second;
   auto c = comments.find(in.addr);
   if (c != comments.end()) {
     o["comment"] = c->second;
@@ -2626,6 +2632,10 @@ void handleCfg(const httplib::Request &req, httplib::Response &res) {
           leaders.insert(a + in.length);
     }
     auto comments = s->comments();
+    std::vector<const Insn *> seq;
+    for (auto &[a, in] : insns)
+      seq.push_back(&in);
+    std::map<uint64_t, std::string> argNotes = callArgumentNotes(*s, seq);
     json::Array blocks;
     std::map<uint64_t, std::vector<uint64_t>> liveSuccs;
     unsigned count = 0;
@@ -2635,7 +2645,7 @@ void handleCfg(const httplib::Request &req, httplib::Response &res) {
       const Insn *last = nullptr;
       while (it != insns.end()) {
         last = &it->second;
-        lines.push_back(insnJson(*s, it->second, comments));
+        lines.push_back(insnJson(*s, it->second, comments, &argNotes));
         uint64_t next = it->first + it->second.length;
         ++it;
         if (last->endsFlow() || last->kind == Insn::Kind::CondJump ||
@@ -3068,9 +3078,13 @@ void addRoutes(httplib::Server &svr) {
     json::Array arr;
     // before=1: the items that end at addr (scrolling up).
     bool before = req.get_param_value("before") == "1";
-    for (const Insn &in : before ? s->listingBefore(*addr, count)
-                                 : s->listing(*addr, count))
-      arr.push_back(insnJson(*s, in, comments));
+    std::vector<Insn> listing = before ? s->listingBefore(*addr, count) : s->listing(*addr, count);
+    std::vector<const Insn *> seq;
+    for (const Insn &in : listing)
+      seq.push_back(&in);
+    std::map<uint64_t, std::string> argNotes = callArgumentNotes(*s, seq);
+    for (const Insn &in : listing)
+      arr.push_back(insnJson(*s, in, comments, &argNotes));
     sendJson(res, std::move(arr));
   });
 

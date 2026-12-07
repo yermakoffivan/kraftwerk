@@ -374,6 +374,7 @@ export function DisasmPane() {
                 <CveBubble addr={x.addr} marks={cveMarks.get(big(x.addr))} />
                 {c && <span className="d-cmt">{'    ; '}{c}</span>}
                 {!c && auto && <span className="d-cmt">{'    ; '}{auto}</span>}
+                {x.argNote && <span className="d-arg" title="argument of the next call">{c || auto ? '  · ' : '    ; '}{x.argNote}</span>}
               </div>
             );
           }}

@@ -179,6 +179,14 @@ yet the binary's own functions (needs phase 5's per-call typing).
 
 ## Phase 5: typed call arguments in the disassembly
 
+Done (2026-12-07): `lib/Service/ArgNotes.cpp`, computed per request over
+the listing window or the function's instructions (no cache needed: at
+most 40 instructions back per call). Differences from the plan below: no
+search along a single predecessor (straight-line code only; a branch target
+in between stops the scan, so does a gap in the listing window); the call's
+prototype stays its comment. Variadic arguments are not named. The values
+of pointer constants other than 0 (SIG_IGN) are not named.
+
 - For calls to a function with a prototype: find, backwards in the block
   (and along a single predecessor), the instruction that sets each argument
   register or outgoing stack slot (Win64, SysV, AAPCS64, i386 cdecl/stdcall)

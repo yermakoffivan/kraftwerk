@@ -1,0 +1,51 @@
+//===- ArgNotes.h - Typed call arguments in the disassembly ------*- C++ -*-===//
+//
+// For calls to functions with a prototype (imports, import thunks, named
+// functions the headers declare, C++ manglings): the instruction that sets
+// each argument register or outgoing stack slot, found backwards in
+// straight-line code before the call, and a note for it:
+//
+//   mov r8d, 0x01        ; dwShareMode = FILE_SHARE_READ
+//   xor r9d, r9d         ; lpSecurityAttributes = NULL
+//   lea rcx, [rsp+0x40]  ; lpStartupInfo (LPSTARTUPINFOW)
+//
+// Conventions: Win64, SysV x86-64, i386 (cdecl and stdcall: pushes and
+// [esp+N] stores), AAPCS64.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef KRAFTWERK_SERVICE_ARGNOTES_H
+#define KRAFTWERK_SERVICE_ARGNOTES_H
+
+#include "kraftwerk/Service/Disassembler.h"
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace kraftwerk::service {
+
+class Session;
+
+/// Notes by instruction address for the calls in `insns` (in address
+/// order; a gap between two instructions ends straight-line code).
+std::map<uint64_t, std::string> callArgumentNotes(Session &s,
+                                                  const std::vector<const Insn *> &insns);
+
+namespace argnotes {
+/// The register family of an x86 or AArch64 register name ("r8d" -> "r8",
+/// "ecx" -> "rcx", "w2" -> "x2", "xmm1" -> "xmm1", "s0" -> "v0"); empty if
+/// it is none.
+std::string family(llvm::StringRef reg);
+/// The operands of an Intel/AArch64 instruction text, split at top-level
+/// commas ("mov dword ptr [rsp+0x20], 0x03" -> {"dword ptr [rsp+0x20]",
+/// "0x03"}).
+std::vector<std::string> operands(llvm::StringRef text, llvm::StringRef mnemonic);
+} // namespace argnotes
+
+} // namespace kraftwerk::service
+
+#endif
