@@ -34,12 +34,19 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "httplib.h"
 #ifdef _WIN32
 #undef pascal
 #undef small
+#else
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include "llvm/Demangle/Demangle.h"
 #include "kraftwerk/Service/Prototypes.h"
@@ -541,6 +548,7 @@ struct Endpoint {
 
 Endpoint splitEndpoint(llvm::StringRef url) {
   Endpoint e;
+  url = url.trim();
   size_t scheme = url.find("://");
   size_t pathStart =
       url.find('/', scheme == llvm::StringRef::npos ? 0 : scheme + 3);
@@ -553,10 +561,296 @@ Endpoint splitEndpoint(llvm::StringRef url) {
   return e;
 }
 
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+bool isHttpsOrigin(llvm::StringRef origin) {
+  return origin.starts_with_insensitive("https://");
+}
+#endif
+
 bool isLocalEndpoint(llvm::StringRef url) {
   return url.contains("://127.") || url.contains("://localhost") ||
          url.contains("://[::1]");
 }
+
+/// Constructs an httplib::Client without letting invalid URLs or unsupported
+/// schemes terminate the server process.
+std::unique_ptr<httplib::Client> makeHttpClient(const std::string &origin,
+                                                std::string &error) {
+  if (origin.empty()) {
+    error = "empty LLM endpoint URL";
+    return nullptr;
+  }
+  try {
+    auto cli = std::make_unique<httplib::Client>(origin);
+    if (!cli->is_valid()) {
+      error = "invalid LLM endpoint URL: " + origin;
+      return nullptr;
+    }
+    return cli;
+  } catch (const std::exception &e) {
+    error = std::string("invalid LLM endpoint '") + origin + "': " + e.what();
+    return nullptr;
+  }
+}
+
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+/// Parses the final HTTP status code from curl's `-D` header dump.
+int parseHttpStatusFromHeaders(llvm::StringRef headers) {
+  int status = 0;
+  llvm::SmallVector<llvm::StringRef> lines;
+  headers.split(lines, '\n');
+  for (llvm::StringRef l : lines) {
+    l = l.trim();
+    if (!l.starts_with_insensitive("HTTP/"))
+      continue;
+    size_t sp = l.find(' ');
+    if (sp == llvm::StringRef::npos)
+      continue;
+    llvm::StringRef rest = l.substr(sp + 1).ltrim();
+    int code = 0;
+    if (!rest.take_while([](char c) { return c >= '0' && c <= '9'; })
+             .getAsInteger(10, code))
+      status = code;
+  }
+  return status;
+}
+
+/// Escapes a value for a curl `-K` config file double-quoted string.
+std::string curlEscapeConfig(llvm::StringRef s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (char c : s) {
+    if (c == '\\' || c == '"')
+      out += '\\';
+    else if (c == '\r' || c == '\n')
+      continue;
+    out += c;
+  }
+  return out;
+}
+
+/// HTTPS fallback via `curl` when kraftwerk-server is built without OpenSSL.
+/// Passes the API key via a mode-0600 `-K` config file (never in argv).
+bool runCurlRequest(
+    const std::string &url, const std::string &method,
+    const std::string &apiKey, const std::string *bodyText,
+    const std::string &acceptHeader, int connectTimeoutSec, int maxTimeSec,
+    const std::function<bool(const char *, size_t)> &onChunk,
+    const std::function<bool()> &isCancelled, int &httpStatus,
+    std::string &bodyOut, std::string &error) {
+  httpStatus = 0;
+  auto curl = llvm::sys::findProgramByName("curl");
+  if (!curl) {
+    error = "HTTPS endpoint requires OpenSSL or `curl` on PATH";
+    return false;
+  }
+
+  struct TempFile {
+    std::string path;
+    ~TempFile() {
+      if (!path.empty())
+        llvm::sys::fs::remove(path);
+    }
+  };
+  auto makeTemp = [&](llvm::StringRef prefix, TempFile &tf,
+                      llvm::StringRef content = "") -> bool {
+    int fd = -1;
+    llvm::SmallString<128> p;
+    if (auto ec = llvm::sys::fs::createTemporaryFile(prefix, "tmp", fd, p,
+                                                     llvm::sys::fs::OF_None)) {
+      error = "failed to create temp file: " + ec.message();
+      return false;
+    }
+    tf.path = p.str().str();
+#ifndef _WIN32
+    ::fchmod(fd, 0600);
+#endif
+    llvm::raw_fd_ostream os(fd, /*shouldClose=*/true);
+    if (!content.empty())
+      os << content;
+    os.flush();
+    return !os.has_error();
+  };
+
+  TempFile hdrFile, cfgFile, bodyFile;
+  if (!makeTemp("kw-hdr", hdrFile))
+    return false;
+
+  std::vector<std::string> argv = {
+      *curl,
+      "-sS",
+      "-N",
+      "--proto",
+      "=https",
+      "--connect-timeout",
+      std::to_string(connectTimeoutSec),
+      "--max-time",
+      std::to_string(maxTimeSec),
+      "-X",
+      method,
+      "-D",
+      hdrFile.path,
+  };
+  if (!acceptHeader.empty()) {
+    argv.push_back("-H");
+    argv.push_back("Accept: " + acceptHeader);
+  }
+  if (bodyText) {
+    if (!makeTemp("kw-body", bodyFile, *bodyText))
+      return false;
+    argv.push_back("-H");
+    argv.push_back("Content-Type: application/json");
+    argv.push_back("--data-binary");
+    argv.push_back("@" + bodyFile.path);
+  }
+  if (!apiKey.empty()) {
+    std::string cfgText =
+        "header = \"Authorization: Bearer " + curlEscapeConfig(apiKey) + "\"\n";
+    if (!makeTemp("kw-cfg", cfgFile, cfgText))
+      return false;
+    argv.push_back("-K");
+    argv.push_back(cfgFile.path);
+  }
+  argv.push_back(url);
+
+#ifndef _WIN32
+  int outPipe[2] = {-1, -1};
+  int errPipe[2] = {-1, -1};
+  if (::pipe(outPipe) != 0 || ::pipe(errPipe) != 0) {
+    if (outPipe[0] >= 0) { ::close(outPipe[0]); ::close(outPipe[1]); }
+    if (errPipe[0] >= 0) { ::close(errPipe[0]); ::close(errPipe[1]); }
+    error = "failed to create pipe for curl";
+    return false;
+  }
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(outPipe[0]); ::close(outPipe[1]);
+    ::close(errPipe[0]); ::close(errPipe[1]);
+    error = "failed to fork curl";
+    return false;
+  }
+  if (pid == 0) {
+    ::dup2(outPipe[1], STDOUT_FILENO);
+    ::dup2(errPipe[1], STDERR_FILENO);
+    ::close(outPipe[0]); ::close(outPipe[1]);
+    ::close(errPipe[0]); ::close(errPipe[1]);
+    std::vector<char *> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (std::string &a : argv)
+      cargv.push_back(a.data());
+    cargv.push_back(nullptr);
+    ::execv(cargv[0], cargv.data());
+    ::_exit(127);
+  }
+  ::close(outPipe[1]);
+  ::close(errPipe[1]);
+
+  std::string errText;
+  bool outOpen = true, errOpen = true;
+  bool aborted = false;
+  char buf[4096];
+  while (outOpen || errOpen) {
+    if (isCancelled && isCancelled()) {
+      aborted = true;
+      ::kill(pid, SIGTERM);
+      break;
+    }
+    struct pollfd pfds[2];
+    nfds_t nfds = 0;
+    int outIdx = -1, errIdx = -1;
+    if (outOpen) {
+      outIdx = int(nfds);
+      pfds[nfds++] = {outPipe[0], POLLIN, 0};
+    }
+    if (errOpen) {
+      errIdx = int(nfds);
+      pfds[nfds++] = {errPipe[0], POLLIN, 0};
+    }
+    int pr = ::poll(pfds, nfds, 200);
+    if (pr < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    if (pr == 0)
+      continue;
+    if (outIdx >= 0 && (pfds[outIdx].revents & (POLLIN | POLLHUP | POLLERR))) {
+      ssize_t n = ::read(outPipe[0], buf, sizeof(buf));
+      if (n > 0) {
+        if (onChunk) {
+          if (!onChunk(buf, size_t(n))) {
+            aborted = true;
+            ::kill(pid, SIGTERM);
+            break;
+          }
+        } else {
+          bodyOut.append(buf, size_t(n));
+        }
+      } else {
+        outOpen = false;
+      }
+    }
+    if (errIdx >= 0 && (pfds[errIdx].revents & (POLLIN | POLLHUP | POLLERR))) {
+      ssize_t n = ::read(errPipe[0], buf, sizeof(buf));
+      if (n > 0)
+        errText.append(buf, size_t(n));
+      else
+        errOpen = false;
+    }
+  }
+  ::close(outPipe[0]);
+  ::close(errPipe[0]);
+  int wstatus = 0;
+  while (::waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+  if (aborted) {
+    error = "stopped";
+    return false;
+  }
+  if (auto mb = llvm::MemoryBuffer::getFile(hdrFile.path))
+    httpStatus = parseHttpStatusFromHeaders((*mb)->getBuffer());
+  int rc = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+  if (rc != 0 && httpStatus == 0) {
+    error = "cannot reach the LLM at " + url +
+            (errText.empty() ? "" : " (" + llvm::StringRef(errText).trim().str() + ")");
+    return false;
+  }
+  return true;
+#else
+  TempFile outFile, errFile;
+  if (!makeTemp("kw-out", outFile) || !makeTemp("kw-err", errFile))
+    return false;
+  argv.push_back("-o");
+  argv.push_back(outFile.path);
+  llvm::SmallVector<llvm::StringRef> args;
+  for (const std::string &a : argv)
+    args.push_back(a);
+  std::optional<llvm::StringRef> redirects[] = {
+      std::nullopt, std::nullopt, llvm::StringRef(errFile.path)};
+  std::string execErr;
+  int rc = llvm::sys::ExecuteAndWait(*curl, args, std::nullopt, redirects,
+                                     unsigned(maxTimeSec + 5), 0, &execErr);
+  if (auto mb = llvm::MemoryBuffer::getFile(hdrFile.path))
+    httpStatus = parseHttpStatusFromHeaders((*mb)->getBuffer());
+  if (auto mb = llvm::MemoryBuffer::getFile(outFile.path)) {
+    llvm::StringRef data = (*mb)->getBuffer();
+    if (onChunk)
+      onChunk(data.data(), data.size());
+    else
+      bodyOut = data.str();
+  }
+  if (rc != 0 && httpStatus == 0) {
+    std::string errText = execErr;
+    if (auto mb = llvm::MemoryBuffer::getFile(errFile.path))
+      if (!(*mb)->getBuffer().trim().empty())
+        errText = (*mb)->getBuffer().trim().str();
+    error = "cannot reach the LLM at " + url +
+            (errText.empty() ? "" : " (" + errText + ")");
+    return false;
+  }
+  return true;
+#endif
+}
+#endif // !CPPHTTPLIB_OPENSSL_SUPPORT
 
 class EventStream {
 public:
@@ -586,10 +880,6 @@ std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
                                              std::string &error,
                                              json::Array toolList = toolSchemas()) {
   Endpoint ep = splitEndpoint(cfg.endpoint);
-  httplib::Client cli(ep.origin);
-  cli.set_connection_timeout(10);
-  cli.set_read_timeout(900);
-  cli.set_write_timeout(60);
 
   json::Object body{{"messages", json::Array(messages)},
                     {"tools", std::move(toolList)},
@@ -664,17 +954,8 @@ std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
       }
   };
 
-  httplib::Request req;
-  req.method = "POST";
-  req.path = ep.prefix + "/chat/completions";
-  req.set_header("Content-Type", "application/json");
-  req.set_header("Accept", "text/event-stream");
-  if (!cfg.apiKey.empty())
-    req.set_header("Authorization", "Bearer " + cfg.apiKey);
-  req.body = bodyText;
   std::string nonStream; // a server that ignores "stream" sends one JSON body
-  req.content_receiver = [&](const char *data, size_t len, uint64_t,
-                             uint64_t) {
+  auto feedChunk = [&](const char *data, size_t len) -> bool {
     pending.append(data, len);
     size_t nl;
     while ((nl = pending.find('\n')) != std::string::npos) {
@@ -690,7 +971,53 @@ std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
     }
     return ev.alive() && !state.agentCancel.load();
   };
-  auto res = cli.send(req);
+
+  int status = 0;
+  std::string fallbackBody;
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+  if (isHttpsOrigin(ep.origin)) {
+    std::string fullUrl = ep.origin + ep.prefix + "/chat/completions";
+    if (!runCurlRequest(
+            fullUrl, "POST", cfg.apiKey, &bodyText, "text/event-stream", 10,
+            900, feedChunk,
+            [&] { return state.agentCancel.load() || !ev.alive(); }, status,
+            fallbackBody, error))
+      return std::nullopt;
+  } else
+#endif
+  {
+    auto cli = makeHttpClient(ep.origin, error);
+    if (!cli)
+      return std::nullopt;
+    cli->set_connection_timeout(10);
+    cli->set_read_timeout(900);
+    cli->set_write_timeout(60);
+    httplib::Request req;
+    req.method = "POST";
+    req.path = ep.prefix + "/chat/completions";
+    req.set_header("Content-Type", "application/json");
+    req.set_header("Accept", "text/event-stream");
+    if (!cfg.apiKey.empty())
+      req.set_header("Authorization", "Bearer " + cfg.apiKey);
+    req.body = bodyText;
+    req.content_receiver = [&](const char *data, size_t len, uint64_t,
+                               uint64_t) { return feedChunk(data, len); };
+    auto res = cli->send(req);
+    if (!res) {
+      if (state.agentCancel.load() || !ev.alive()) {
+        error = "stopped";
+        return std::nullopt;
+      }
+      error = "cannot reach the LLM at " + cfg.endpoint + " (" +
+              httplib::to_string(res.error()) +
+              "). Start llama-server, e.g. `llama-server -m MODEL.gguf --jinja "
+              "-c 32768 --port 8080`, or change the endpoint in the agent "
+              "settings.";
+      return std::nullopt;
+    }
+    status = res->status;
+    fallbackBody = res->body;
+  }
   if (!pending.empty()) {
     llvm::StringRef l(pending);
     if (l.consume_front("data:"))
@@ -698,21 +1025,9 @@ std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
     else
       nonStream += pending;
   }
-  if (!res) {
-    if (state.agentCancel.load() || !ev.alive()) {
-      error = "stopped";
-      return std::nullopt;
-    }
-    error = "cannot reach the LLM at " + cfg.endpoint + " (" +
-            httplib::to_string(res.error()) +
-            "). Start llama-server, e.g. `llama-server -m MODEL.gguf --jinja "
-            "-c 32768 --port 8080`, or change the endpoint in the agent "
-            "settings.";
-    return std::nullopt;
-  }
-  if (res->status != 200) {
-    error = formatv("LLM endpoint returned HTTP {0}: {1}", res->status,
-                    llvm::StringRef(nonStream.empty() ? res->body : nonStream)
+  if (status != 200) {
+    error = formatv("LLM endpoint returned HTTP {0}: {1}", status,
+                    llvm::StringRef(nonStream.empty() ? fallbackBody : nonStream)
                         .take_front(2000))
                 .str();
     return std::nullopt;
@@ -1154,9 +1469,6 @@ std::optional<std::string> complete(const AgentConfig &cfg,
                                     const json::Array &messages,
                                     std::string &error, bool jsonMode) {
   Endpoint ep = splitEndpoint(cfg.endpoint);
-  httplib::Client cli(ep.origin);
-  cli.set_connection_timeout(10);
-  cli.set_read_timeout(600);
   json::Object body{{"messages", json::Array(messages)},
                     {"stream", false},
                     {"temperature", cfg.temperature}};
@@ -1169,23 +1481,42 @@ std::optional<std::string> complete(const AgentConfig &cfg,
     llvm::raw_string_ostream os(text);
     os << json::Value(std::move(body));
   }
-  httplib::Headers headers;
-  if (!cfg.apiKey.empty())
-    headers.emplace("Authorization", "Bearer " + cfg.apiKey);
-  auto res = cli.Post(ep.prefix + "/chat/completions", headers, text,
-                      "application/json");
-  if (!res) {
-    error = "cannot reach the LLM at " + cfg.endpoint + " (" +
-            httplib::to_string(res.error()) + ")";
-    return std::nullopt;
+  int status = 0;
+  std::string resBody;
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+  if (isHttpsOrigin(ep.origin)) {
+    if (!runCurlRequest(ep.origin + ep.prefix + "/chat/completions", "POST",
+                        cfg.apiKey, &text, "", 10, 600, nullptr, nullptr,
+                        status, resBody, error))
+      return std::nullopt;
+  } else
+#endif
+  {
+    auto cli = makeHttpClient(ep.origin, error);
+    if (!cli)
+      return std::nullopt;
+    cli->set_connection_timeout(10);
+    cli->set_read_timeout(600);
+    httplib::Headers headers;
+    if (!cfg.apiKey.empty())
+      headers.emplace("Authorization", "Bearer " + cfg.apiKey);
+    auto res = cli->Post(ep.prefix + "/chat/completions", headers, text,
+                         "application/json");
+    if (!res) {
+      error = "cannot reach the LLM at " + cfg.endpoint + " (" +
+              httplib::to_string(res.error()) + ")";
+      return std::nullopt;
+    }
+    status = res->status;
+    resBody = res->body;
   }
-  if (res->status != 200) {
-    error = formatv("LLM endpoint returned HTTP {0}: {1}", res->status,
-                    llvm::StringRef(res->body).take_front(500))
+  if (status != 200) {
+    error = formatv("LLM endpoint returned HTTP {0}: {1}", status,
+                    llvm::StringRef(resBody).take_front(500))
                 .str();
     return std::nullopt;
   }
-  auto v = json::parse(res->body);
+  auto v = json::parse(resBody);
   if (!v) {
     error = "bad response: " + llvm::toString(v.takeError());
     return std::nullopt;
@@ -3576,22 +3907,46 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Get("/api/agent/models", [](const httplib::Request &, httplib::Response &res) {
-    std::string endpoint;
+    std::string endpoint, apiKey;
     {
       std::lock_guard<std::mutex> g(state.mu);
       endpoint = state.agent.endpoint;
+      apiKey = state.agent.apiKey;
     }
     Endpoint ep = splitEndpoint(endpoint);
-    httplib::Client cli(ep.origin);
-    cli.set_connection_timeout(3);
-    cli.set_read_timeout(10);
-    auto r = cli.Get(ep.prefix + "/models");
-    if (!r)
-      return sendJson(res, json::Object{{"reachable", false},
-                                        {"local", isLocalEndpoint(endpoint)},
-                                        {"error", httplib::to_string(r.error())}});
+    int status = 0;
+    std::string body, err;
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+    if (isHttpsOrigin(ep.origin)) {
+      if (!runCurlRequest(ep.origin + ep.prefix + "/models", "GET", apiKey,
+                          nullptr, "", 3, 10, nullptr, nullptr, status, body,
+                          err))
+        return sendJson(res, json::Object{{"reachable", false},
+                                          {"local", isLocalEndpoint(endpoint)},
+                                          {"error", err}});
+    } else
+#endif
+    {
+      auto cli = makeHttpClient(ep.origin, err);
+      if (!cli)
+        return sendJson(res, json::Object{{"reachable", false},
+                                          {"local", isLocalEndpoint(endpoint)},
+                                          {"error", err}});
+      cli->set_connection_timeout(3);
+      cli->set_read_timeout(10);
+      httplib::Headers headers;
+      if (!apiKey.empty())
+        headers.emplace("Authorization", "Bearer " + apiKey);
+      auto r = cli->Get(ep.prefix + "/models", headers);
+      if (!r)
+        return sendJson(res, json::Object{{"reachable", false},
+                                          {"local", isLocalEndpoint(endpoint)},
+                                          {"error", httplib::to_string(r.error())}});
+      status = r->status;
+      body = r->body;
+    }
     json::Array names;
-    auto v = json::parse(r->body);
+    auto v = json::parse(body);
     if (v) {
       if (auto *o = v->getAsObject())
         if (auto *data = o->getArray("data"))
@@ -3602,7 +3957,7 @@ void addRoutes(httplib::Server &svr) {
     } else {
       llvm::consumeError(v.takeError());
     }
-    sendJson(res, json::Object{{"reachable", r->status == 200},
+    sendJson(res, json::Object{{"reachable", status == 200},
                                {"local", isLocalEndpoint(endpoint)},
                                {"models", std::move(names)}});
   });
