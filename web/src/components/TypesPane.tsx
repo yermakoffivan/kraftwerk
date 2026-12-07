@@ -16,6 +16,12 @@ const KIND_MARK: Record<TypeKind, string> = { func: 'f', type: 't', consts: 'c' 
 
 type Ref = { kind: TypeKind; name: string };
 
+/** "windows-x64 + debug info + project types" for PLATFORM+debug.N+user.M. */
+function overlayLabel(name: string): string {
+  const parts = name.split('+');
+  return [parts[0], ...parts.slice(1).map((p) => p.startsWith('debug.') ? 'debug info' : 'project types')].join(' + ');
+}
+
 /** The entry's C text, the names of library entries in it clickable. */
 function LinkedText({ entry, open }: { entry: TypeEntry; open: (r: Ref) => void }) {
   const parts = useMemo(() => {
@@ -115,7 +121,7 @@ export function TypesPane() {
   // A new binary: its own library again.
   useEffect(() => { setLibrary(''); setEntry(null); setHistory([]); }, [session]);
   // New user types: the overlay has a new name.
-  useEffect(() => { setLibrary((l) => (l.includes('+user.') ? '' : l)); }, [typesVersion]);
+  useEffect(() => { setLibrary((l) => (l.includes('+user.') || l.includes('+debug.') ? '' : l)); }, [typesVersion]);
 
   useEffect(() => {
     const n = ++seq.current;
@@ -167,7 +173,7 @@ export function TypesPane() {
                 title={search?.sources?.join(', ') ?? 'type library'}>
           {/* The project's overlay (platform + user types) under its own name. */}
           {search && !search.available.includes(search.library) &&
-            <option value={search.library}>{search.library.replace(/\+user\.\d+$/, '')} + project types</option>}
+            <option value={search.library}>{overlayLabel(search.library)}</option>}
           {(search?.available ?? []).map((l) => <option key={l} value={l}>{l}</option>)}
         </select>
         <button className="btn" onClick={() => setState({ dialog: { kind: 'userTypes' } })}
@@ -186,6 +192,7 @@ export function TypesPane() {
                 <span className={'types-name types-' + it.kind}>{it.name}</span>
                 {it.imported && <span className="types-imported" title="imported by this binary">imported</span>}
                 {it.user && <span className="types-imported" title="declared in the project's user types">user</span>}
+                {it.debug && <span className="types-imported" title="from the binary's debug info (PDB or DWARF)">debug</span>}
               </div>
             );
           }} />

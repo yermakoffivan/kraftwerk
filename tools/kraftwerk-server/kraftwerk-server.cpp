@@ -3322,8 +3322,11 @@ void addRoutes(httplib::Server &svr) {
       TypeLibrary::Kind k = llvm::StringRef(it.kind) == "func" ? TypeLibrary::Func
                             : llvm::StringRef(it.kind) == "type" ? TypeLibrary::Type
                                                                  : TypeLibrary::Consts;
-      if (lib->baseLibrary() && lib->own(k, it.name))
+      llvm::StringRef origin = lib->origin(k, it.name);
+      if (origin == "user")
         o["user"] = true;
+      else if (origin == "debug")
+        o["debug"] = true;
       arr.push_back(std::move(o));
     }
     json::Array sources;

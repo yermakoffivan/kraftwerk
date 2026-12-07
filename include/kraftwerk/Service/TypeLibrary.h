@@ -65,6 +65,12 @@ public:
   /// a user entry).
   bool own(Kind k, llvm::StringRef name) const { return index[k].count(name) != 0; }
 
+  /// Where an entry comes from, walking the overlay chain: "user" (a
+  /// project's declarations), "debug" (debug info) or "platform"; empty if
+  /// no library in the chain has it.
+  llvm::StringRef origin(Kind k, llvm::StringRef name) const;
+  /// The platform library at the bottom of the chain.
+  const TypeLibrary &platformBase() const { return base ? base->platformBase() : *this; }
   const std::string &name() const { return libName; }
   const std::string &platform() const { return platformName; }
   const std::string &arch() const { return archName; }

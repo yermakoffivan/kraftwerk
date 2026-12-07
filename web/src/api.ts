@@ -79,7 +79,7 @@ export interface ImportInfo { slot: Hex; dll: string; name: string; refs: number
 export type TypeKind = 'func' | 'type' | 'consts';
 export interface TypeSearch {
   library: string; available: string[]; sources?: string[]; error?: string; more?: boolean;
-  counts?: Record<TypeKind, number>; items: { name: string; kind: TypeKind; imported?: boolean; user?: boolean }[];
+  counts?: Record<TypeKind, number>; items: { name: string; kind: TypeKind; imported?: boolean; user?: boolean; debug?: boolean }[];
 }
 export interface AppliedType { key: string; decl: string; var: string }
 export interface UserTypes { text: string; applied: AppliedType[]; library: string }

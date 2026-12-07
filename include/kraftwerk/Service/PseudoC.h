@@ -49,11 +49,11 @@ PseudoC printPseudoC(llvm::Function &f, uint64_t base,
 /// records used only through pointers, the type definitions (dependencies
 /// first), #defines of the constants and the function declarations.
 /// `lineAddrs` (one per line of `text`) is kept in step: new lines get 0.
-/// With `userOnly` (a project's overlay library) the #includes stay and
-/// only the overlay's own entries are defined, after them. Types the text
+/// With `nonPlatformOnly` (an overlay library) the #includes stay and only
+/// the user's and debug info's entries are defined, after them. Types the text
 /// already defines are not repeated.
 void makeSelfContained(std::string &text, std::vector<uint64_t> &lineAddrs,
-                       const TypeLibrary &lib, bool userOnly = false);
+                       const TypeLibrary &lib, bool nonPlatformOnly = false);
 
 } // namespace kraftwerk::service
 

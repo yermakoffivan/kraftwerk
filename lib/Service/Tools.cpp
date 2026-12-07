@@ -916,10 +916,26 @@ std::vector<Tool> makeTools() {
                  if (auto t = db.typedefOf(name))
                    out += "typedef " + t->spelling + " " + name + "; // " +
                           std::to_string(t->size) + " bytes\n";
-                 if (const RecordType *r = db.recordForType(name, true))
-                   out += r->text() + "\n";
+                 if (const RecordType *r = db.recordForType(name, true)) {
+                   // Through a typedef: the record under its own tag.
+                   RecordType rc = *r;
+                   for (auto t = db.typedefOf(name); t;) {
+                     llvm::StringRef sp = llvm::StringRef(t->spelling).trim();
+                     sp.consume_front("const ");
+                     sp = sp.rtrim(" *");
+                     if (!sp.consume_front("struct ") && !sp.consume_front("union ")) {
+                       if (sp == name)
+                         break;
+                       t = db.typedefOf(sp);
+                       continue;
+                     }
+                     rc.name = sp.trim().str();
+                     break;
+                   }
+                   out += rc.text() + "\n";
+                 }
                  if (auto *e = db.enumConstants(name)) {
-                   out += "enum " + name + " {\n";
+                   out += (llvm::StringRef(name).starts_with("enum ") ? "" : "enum ") + name + " {\n";
                    for (auto &[c, v] : *e)
                      out += "  " + c + " = " + std::to_string(v) + ",\n";
                    out += "};\n";

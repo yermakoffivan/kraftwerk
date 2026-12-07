@@ -9,9 +9,18 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/DebugInfo.h"
+#include "TypeSink.h"
+#include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/DebugInfo/CodeView/CVTypeVisitor.h"
+#include "llvm/DebugInfo/CodeView/LazyRandomTypeCollection.h"
 #include "llvm/DebugInfo/CodeView/SymbolDeserializer.h"
+#include "llvm/DebugInfo/CodeView/TypeDeserializer.h"
+#include "llvm/DebugInfo/CodeView/TypeRecord.h"
+#include "llvm/DebugInfo/CodeView/TypeVisitorCallbacks.h"
+#include "llvm/DebugInfo/PDB/Native/TpiStream.h"
 #include "llvm/DebugInfo/CodeView/SymbolRecord.h"
 #include "llvm/DebugInfo/MSF/MappedBlockStream.h"
 #include "llvm/DebugInfo/PDB/Native/DbiModuleDescriptor.h"
@@ -30,6 +39,7 @@ using namespace llvm;
 using namespace llvm::codeview;
 using namespace kraftwerk;
 using namespace kraftwerk::service;
+namespace json = llvm::json;
 
 namespace {
 
@@ -50,14 +60,533 @@ struct Reader {
   }
 };
 
+template <typename T> std::optional<T> as(CVType t) {
+  T r(static_cast<TypeRecordKind>(t.kind()));
+  if (Error e = TypeDeserializer::deserializeAs<T>(t, r)) {
+    consumeError(std::move(e));
+    return std::nullopt;
+  }
+  return r;
+}
+
+/// The members of a field list.
+struct Members : TypeVisitorCallbacks {
+  std::vector<DataMemberRecord> data;
+  std::vector<BaseClassRecord> bases;
+  std::vector<EnumeratorRecord> enumerators;
+  Error visitKnownMember(CVMemberRecord &, DataMemberRecord &r) override {
+    data.push_back(r);
+    return Error::success();
+  }
+  Error visitKnownMember(CVMemberRecord &, BaseClassRecord &r) override {
+    bases.push_back(r);
+    return Error::success();
+  }
+  Error visitKnownMember(CVMemberRecord &, EnumeratorRecord &r) override {
+    enumerators.push_back(r);
+    return Error::success();
+  }
+};
+
+bool unnamed(StringRef n) {
+  return n.empty() || n.starts_with("<") || n.starts_with("__unnamed") || n.contains("<unnamed-") ||
+         n.contains("<anonymous-");
+}
+
+/// TPI records as type library expressions (docs/debuginfo-design.md,
+/// "Types (TPI)").
+struct PdbTypes {
+  pdb::TpiStream &tpi;
+  LazyRandomTypeCollection &types;
+  dbg::TypeSink &sink;
+  const TypeLibrary *plat;
+  std::map<uint32_t, json::Value> cache;
+  std::map<uint32_t, uint64_t> aligns;
+
+  std::optional<CVType> get(TypeIndex ti) {
+    if (ti.isSimple() || ti.isNoneType())
+      return std::nullopt;
+    return types.tryGetType(ti);
+  }
+
+  /// A forward reference's full declaration.
+  TypeIndex full(TypeIndex ti) {
+    auto t = get(ti);
+    if (!t)
+      return ti;
+    bool fwd = false;
+    if (t->kind() == LF_STRUCTURE || t->kind() == LF_CLASS || t->kind() == LF_INTERFACE) {
+      if (auto r = as<ClassRecord>(*t))
+        fwd = r->isForwardRef();
+    } else if (t->kind() == LF_UNION) {
+      if (auto r = as<UnionRecord>(*t))
+        fwd = r->isForwardRef();
+    } else if (t->kind() == LF_ENUM) {
+      if (auto r = as<EnumRecord>(*t))
+        fwd = r->isForwardRef();
+    }
+    if (!fwd)
+      return ti;
+    auto f = tpi.findFullDeclForForwardRef(ti);
+    if (!f) {
+      consumeError(f.takeError());
+      return ti;
+    }
+    return *f;
+  }
+
+  json::Value simple(TypeIndex ti) {
+    using C = dbg::TypeSink::Class;
+    json::Value base("void");
+    auto existing = [&](StringRef name, C cls, bool sgn, uint64_t size) -> json::Value {
+      if (plat && plat->definition(name))
+        return json::Value(name);
+      return sink.builtin(cls, sgn, size);
+    };
+    switch (ti.getSimpleKind()) {
+    case SimpleTypeKind::Void:
+    case SimpleTypeKind::None:
+    case SimpleTypeKind::NotTranslated: base = "void"; break;
+    case SimpleTypeKind::Boolean8: base = sink.builtin(C::Bool, false, 1, "_Bool"); break;
+    case SimpleTypeKind::NarrowCharacter: base = sink.builtin(C::Char, true, 1, "char"); break;
+    case SimpleTypeKind::SignedCharacter:
+    case SimpleTypeKind::SByte: base = sink.builtin(C::Int, true, 1, "signed char"); break;
+    case SimpleTypeKind::UnsignedCharacter:
+    case SimpleTypeKind::Byte:
+    case SimpleTypeKind::Character8: base = sink.builtin(C::Int, false, 1, "unsigned char"); break;
+    case SimpleTypeKind::WideCharacter: base = existing("wchar_t", C::Int, false, 2); break;
+    case SimpleTypeKind::Character16: base = existing("char16_t", C::Int, false, 2); break;
+    case SimpleTypeKind::Character32: base = existing("char32_t", C::Int, false, 4); break;
+    case SimpleTypeKind::Int16Short:
+    case SimpleTypeKind::Int16: base = sink.builtin(C::Int, true, 2, "short"); break;
+    case SimpleTypeKind::UInt16Short:
+    case SimpleTypeKind::UInt16: base = sink.builtin(C::Int, false, 2, "unsigned short"); break;
+    case SimpleTypeKind::Int32Long: base = sink.builtin(C::Int, true, 4, "long"); break;
+    case SimpleTypeKind::UInt32Long: base = sink.builtin(C::Int, false, 4, "unsigned long"); break;
+    case SimpleTypeKind::Int32: base = sink.builtin(C::Int, true, 4, "int"); break;
+    case SimpleTypeKind::UInt32: base = sink.builtin(C::Int, false, 4, "unsigned int"); break;
+    case SimpleTypeKind::Int64Quad:
+    case SimpleTypeKind::Int64: base = sink.builtin(C::Int, true, 8, "long long"); break;
+    case SimpleTypeKind::UInt64Quad:
+    case SimpleTypeKind::UInt64: base = sink.builtin(C::Int, false, 8, "unsigned long long"); break;
+    case SimpleTypeKind::Int128Oct:
+    case SimpleTypeKind::Int128: base = sink.builtin(C::Int, true, 16); break;
+    case SimpleTypeKind::UInt128Oct:
+    case SimpleTypeKind::UInt128: base = sink.builtin(C::Int, false, 16); break;
+    case SimpleTypeKind::Float16: base = sink.builtin(C::FP, true, 2); break;
+    case SimpleTypeKind::Float32: base = sink.builtin(C::FP, true, 4, "float"); break;
+    case SimpleTypeKind::Float64: base = sink.builtin(C::FP, true, 8, "double"); break;
+    case SimpleTypeKind::Float80: base = sink.builtin(C::FP, true, plat && plat->definition("long double") ? 8 : 10, "long double"); break;
+    case SimpleTypeKind::HResult: base = existing("HRESULT", C::Int, true, 4); break;
+    default: base = sink.builtin(C::Int, false, 4); break;
+    }
+    if (ti.getSimpleMode() != SimpleTypeMode::Direct)
+      return json::Object{{"ptr", std::move(base)}};
+    return base;
+  }
+
+  uint64_t simpleSize(TypeIndex ti) {
+    if (ti.getSimpleMode() != SimpleTypeMode::Direct)
+      return ti.getSimpleMode() == SimpleTypeMode::NearPointer64 ? 8 : 4;
+    switch (ti.getSimpleKind()) {
+    case SimpleTypeKind::Void: case SimpleTypeKind::None: return 0;
+    case SimpleTypeKind::Boolean8: case SimpleTypeKind::NarrowCharacter:
+    case SimpleTypeKind::SignedCharacter: case SimpleTypeKind::UnsignedCharacter:
+    case SimpleTypeKind::SByte: case SimpleTypeKind::Byte: case SimpleTypeKind::Character8: return 1;
+    case SimpleTypeKind::WideCharacter: case SimpleTypeKind::Character16:
+    case SimpleTypeKind::Int16Short: case SimpleTypeKind::Int16: case SimpleTypeKind::UInt16Short:
+    case SimpleTypeKind::UInt16: case SimpleTypeKind::Float16: return 2;
+    case SimpleTypeKind::Int64Quad: case SimpleTypeKind::Int64: case SimpleTypeKind::UInt64Quad:
+    case SimpleTypeKind::UInt64: case SimpleTypeKind::Float64: return 8;
+    case SimpleTypeKind::Float80: return 10;
+    case SimpleTypeKind::Int128Oct: case SimpleTypeKind::Int128: case SimpleTypeKind::UInt128Oct:
+    case SimpleTypeKind::UInt128: return 16;
+    default: return 4;
+    }
+  }
+
+  uint64_t sizeOf(TypeIndex ti) {
+    if (ti.isSimple())
+      return simpleSize(ti);
+    auto t = get(full(ti));
+    if (!t)
+      return 0;
+    switch (t->kind()) {
+    case LF_STRUCTURE: case LF_CLASS: case LF_INTERFACE:
+      if (auto r = as<ClassRecord>(*t)) return r->getSize();
+      return 0;
+    case LF_UNION:
+      if (auto r = as<UnionRecord>(*t)) return r->getSize();
+      return 0;
+    case LF_ENUM:
+      if (auto r = as<EnumRecord>(*t)) return sizeOf(r->getUnderlyingType());
+      return 0;
+    case LF_POINTER:
+      if (auto r = as<PointerRecord>(*t)) return r->getSize();
+      return 0;
+    case LF_MODIFIER:
+      if (auto r = as<ModifierRecord>(*t)) return sizeOf(r->getModifiedType());
+      return 0;
+    case LF_ARRAY:
+      if (auto r = as<ArrayRecord>(*t)) return r->getSize();
+      return 0;
+    default:
+      return 0;
+    }
+  }
+
+  uint64_t alignOf(TypeIndex ti) {
+    if (ti.isSimple())
+      return std::max<uint64_t>(1, std::min<uint64_t>(simpleSize(ti), 8));
+    ti = full(ti);
+    auto t = get(ti);
+    if (!t)
+      return 1;
+    switch (t->kind()) {
+    case LF_POINTER:
+    case LF_ENUM:
+      return std::max<uint64_t>(1, std::min<uint64_t>(sizeOf(ti), 8));
+    case LF_MODIFIER:
+      if (auto r = as<ModifierRecord>(*t)) return alignOf(r->getModifiedType());
+      return 1;
+    case LF_ARRAY:
+      if (auto r = as<ArrayRecord>(*t)) return alignOf(r->getElementType());
+      return 1;
+    case LF_STRUCTURE: case LF_CLASS: case LF_INTERFACE: case LF_UNION: {
+      if (auto it = aligns.find(ti.getIndex()); it != aligns.end())
+        return it->second;
+      aligns[ti.getIndex()] = 1;
+      TypeIndex fl;
+      if (t->kind() == LF_UNION) {
+        if (auto r = as<UnionRecord>(*t)) fl = r->getFieldList();
+      } else if (auto r = as<ClassRecord>(*t)) {
+        fl = r->getFieldList();
+      }
+      uint64_t a = 1;
+      Members m = members(fl);
+      for (const DataMemberRecord &d : m.data)
+        a = std::max(a, alignOf(bitfieldBase(d.getType())));
+      for (const BaseClassRecord &b : m.bases)
+        a = std::max(a, alignOf(b.getBaseType()));
+      return aligns[ti.getIndex()] = a;
+    }
+    default:
+      return 1;
+    }
+  }
+
+  TypeIndex bitfieldBase(TypeIndex ti) {
+    if (auto t = get(ti); t && t->kind() == LF_BITFIELD)
+      if (auto r = as<BitFieldRecord>(*t))
+        return r->getType();
+    return ti;
+  }
+
+  Members members(TypeIndex fl) {
+    Members m;
+    auto t = get(fl);
+    if (!t || t->kind() != LF_FIELDLIST)
+      return m;
+    if (auto r = as<FieldListRecord>(*t))
+      if (Error e = visitMemberRecordStream(r->Data, m))
+        consumeError(std::move(e));
+    return m;
+  }
+
+  json::Value type(TypeIndex ti) {
+    if (ti.isSimple() || ti.isNoneType())
+      return simple(ti);
+    if (auto it = cache.find(ti.getIndex()); it != cache.end())
+      return it->second;
+    json::Value v = compute(ti);
+    cache.insert({ti.getIndex(), v});
+    return v;
+  }
+
+  json::Value compute(TypeIndex ti) {
+    auto t = get(ti);
+    if (!t)
+      return json::Value("void");
+    switch (t->kind()) {
+    case LF_POINTER: {
+      auto r = as<PointerRecord>(*t);
+      if (!r || r->isPointerToMember())
+        return json::Object{{"ptr", json::Value("void")}};
+      return json::Object{{"ptr", type(r->getReferentType())}};
+    }
+    case LF_MODIFIER: {
+      auto r = as<ModifierRecord>(*t);
+      if (!r)
+        return json::Value("void");
+      json::Value m = type(r->getModifiedType());
+      if ((r->getModifiers() & ModifierOptions::Const) != ModifierOptions::None)
+        return json::Object{{"const", std::move(m)}};
+      return m;
+    }
+    case LF_ARRAY: {
+      auto r = as<ArrayRecord>(*t);
+      if (!r)
+        return json::Value("void");
+      uint64_t es = sizeOf(r->getElementType());
+      json::Object a{{"array", type(r->getElementType())}};
+      if (es && r->getSize())
+        a["n"] = int64_t(r->getSize() / es);
+      return a;
+    }
+    case LF_PROCEDURE: {
+      auto r = as<ProcedureRecord>(*t);
+      if (!r)
+        return json::Value("void");
+      auto [params, variadic] = args(r->getArgumentList());
+      json::Array ps;
+      for (TypeIndex a : params)
+        ps.push_back(type(a));
+      return json::Object{{"fn", json::Object{{"ret", type(r->getReturnType())},
+                                              {"params", std::move(ps)},
+                                              {"variadic", variadic}}}};
+    }
+    case LF_MFUNCTION: {
+      auto r = as<MemberFunctionRecord>(*t);
+      if (!r)
+        return json::Value("void");
+      auto [params, variadic] = args(r->getArgumentList());
+      json::Array ps;
+      if (!r->getThisType().isNoneType())
+        ps.push_back(type(r->getThisType()));
+      for (TypeIndex a : params)
+        ps.push_back(type(a));
+      return json::Object{{"fn", json::Object{{"ret", type(r->getReturnType())},
+                                              {"params", std::move(ps)},
+                                              {"variadic", variadic}}}};
+    }
+    case LF_STRUCTURE: case LF_CLASS: case LF_INTERFACE: case LF_UNION: case LF_ENUM:
+      return record(ti, *t);
+    default:
+      return json::Value("void");
+    }
+  }
+
+  /// An argument list; a trailing "no type" means variadic.
+  std::pair<std::vector<TypeIndex>, bool> args(TypeIndex list) {
+    std::vector<TypeIndex> out;
+    bool variadic = false;
+    if (auto t = get(list); t && t->kind() == LF_ARGLIST)
+      if (auto r = as<ArgListRecord>(*t))
+        for (TypeIndex a : r->getIndices()) {
+          if (a.isNoneType()) {
+            variadic = true;
+            continue;
+          }
+          out.push_back(a);
+        }
+    return {out, variadic};
+  }
+
+  json::Value record(TypeIndex ti, CVType t) {
+    std::string kw = t.kind() == LF_UNION ? "union" : t.kind() == LF_ENUM ? "enum" : "struct";
+    TypeIndex fi = full(ti);
+    std::optional<CVType> ft = fi == ti ? t : get(fi);
+    if (!ft)
+      ft = t;
+    StringRef bare;
+    if (kw == "union") {
+      if (auto r = as<UnionRecord>(*ft)) bare = r->getName();
+    } else if (kw == "enum") {
+      if (auto r = as<EnumRecord>(*ft)) bare = r->getName();
+    } else if (auto r = as<ClassRecord>(*ft)) {
+      bare = r->getName();
+    }
+    std::string bareName = bare.str();
+    if (unnamed(bareName))
+      return body(*ft, kw);
+    std::string name = kw + " " + bareName;
+    if (sink.claimedOrPlatform(name))
+      return json::Value(name);
+    if (!sink.wants(name))
+      return json::Value("void");
+    cache.insert({ti.getIndex(), json::Value(name)});
+    cache.insert({fi.getIndex(), json::Value(name)});
+    sink.claim(name);
+    bool stillForward = false;
+    if (kw == "union") {
+      if (auto r = as<UnionRecord>(*ft)) stillForward = r->isForwardRef();
+    } else if (kw == "enum") {
+      if (auto r = as<EnumRecord>(*ft)) stillForward = r->isForwardRef();
+    } else if (auto r = as<ClassRecord>(*ft)) {
+      stillForward = r->isForwardRef();
+    }
+    if (stillForward)
+      sink.defineType(name, json::Object{{"opaque", kw}});
+    else
+      sink.defineType(name, body(*ft, kw));
+    return json::Value(name);
+  }
+
+  json::Value body(CVType t, const std::string &kw) {
+    if (kw == "enum") {
+      auto r = as<EnumRecord>(t);
+      json::Array values;
+      uint64_t size = 4;
+      if (r) {
+        size = sizeOf(r->getUnderlyingType());
+        // Values as the underlying type has them (signed or not).
+        TypeIndex u = r->getUnderlyingType();
+        bool isSigned = u.isSimple() && (u.getSimpleKind() == SimpleTypeKind::Int32 ||
+                                         u.getSimpleKind() == SimpleTypeKind::Int32Long ||
+                                         u.getSimpleKind() == SimpleTypeKind::Int16Short ||
+                                         u.getSimpleKind() == SimpleTypeKind::Int64Quad ||
+                                         u.getSimpleKind() == SimpleTypeKind::SignedCharacter ||
+                                         u.getSimpleKind() == SimpleTypeKind::NarrowCharacter);
+        unsigned bits = unsigned(std::max<uint64_t>(1, size) * 8);
+        for (const EnumeratorRecord &e : members(r->getFieldList()).enumerators) {
+          int64_t v = e.getValue().getExtValue();
+          if (isSigned && bits < 64 && (uint64_t(v) >> (bits - 1)) == 1 && uint64_t(v) < (1ull << bits))
+            v -= int64_t(1ull << bits);
+          values.push_back(json::Array{e.getName(), v});
+        }
+      }
+      return json::Object{{"enum", json::Object{{"size", int64_t(size ? size : 4)},
+                                                {"values", std::move(values)}}}};
+    }
+    TypeIndex fl;
+    uint64_t size = 0;
+    TypeIndex self;
+    if (kw == "union") {
+      if (auto r = as<UnionRecord>(t)) fl = r->getFieldList(), size = r->getSize();
+    } else if (auto r = as<ClassRecord>(t)) {
+      fl = r->getFieldList(), size = r->getSize();
+    }
+    Members m = members(fl);
+    json::Array fields;
+    uint64_t align = 1;
+    for (const BaseClassRecord &b : m.bases) {
+      std::string bn = "base";
+      if (auto bt = get(full(b.getBaseType())))
+        if (auto r = as<ClassRecord>(*bt))
+          bn = r->getName().str();
+      for (char &ch : bn)
+        if (ch == ':' || ch == '<' || ch == '>' || ch == ',' || ch == ' ')
+          ch = '_';
+      fields.push_back(json::Array{bn, type(b.getBaseType()), int64_t(b.getBaseOffset() * 8)});
+      align = std::max(align, alignOf(b.getBaseType()));
+    }
+    for (const DataMemberRecord &d : m.data) {
+      TypeIndex ti = d.getType();
+      int64_t bit = int64_t(d.getFieldOffset() * 8);
+      std::optional<uint64_t> width;
+      if (auto bt = get(ti); bt && bt->kind() == LF_BITFIELD)
+        if (auto r = as<BitFieldRecord>(*bt)) {
+          ti = r->getType();
+          bit += r->getBitOffset();
+          width = r->getBitSize();
+        }
+      json::Array f{d.getName(), type(ti), bit};
+      if (width)
+        f.push_back(int64_t(*width));
+      fields.push_back(std::move(f));
+      align = std::max(align, alignOf(ti));
+    }
+    (void)self;
+    return json::Object{{kw, json::Object{{"size", int64_t(size)},
+                                          {"align", int64_t(align)},
+                                          {"fields", std::move(fields)}}}};
+  }
+
+  /// S_UDT: a typedef, unless it only names the record ("struct config"
+  /// already is "config" in C++).
+  void udt(StringRef name, TypeIndex ti) {
+    if (!dbg::goodName(name) || sink.claimedOrPlatform(name))
+      return;
+    json::Value target = type(ti);
+    if (auto s = target.getAsString()) {
+      StringRef tn = *s;
+      if (tn == name || tn.split(' ').second == name)
+        return;
+    }
+    if (!sink.wants(name))
+      return;
+    sink.defineType(name, json::Object{{"typedef", std::move(target)}});
+  }
+};
+
 /// Decorated C++ names ("?f@ns@@YAHH@Z") are the linkage names; C publics
 /// (x86 "_check", "_f@8") only decorate the name the procedure already has.
 bool isCxxDecorated(StringRef n) { return n.starts_with("?"); }
 
+template <typename P>
+void prototype(PdbTypes &types, LazyRandomTypeCollection *ids, const P &proc, dbg::TypeSink &sink) {
+  TypeIndex ft = proc.type;
+  if (proc.isId) {
+    // S_*PROC32_ID: an IPI LF_FUNC_ID / LF_MFUNC_ID naming the type.
+    if (!ids)
+      return;
+    auto t = ids->tryGetType(ft);
+    if (!t)
+      return;
+    if (t->kind() == LF_FUNC_ID) {
+      if (auto r = as<FuncIdRecord>(*t)) ft = r->getFunctionType(); else return;
+    } else if (t->kind() == LF_MFUNC_ID) {
+      if (auto r = as<MemberFuncIdRecord>(*t)) ft = r->getFunctionType(); else return;
+    } else {
+      return;
+    }
+  }
+  auto t = types.get(ft);
+  if (!t)
+    return;
+  TypeIndex ret, thisType, list;
+  if (t->kind() == LF_PROCEDURE) {
+    auto r = as<ProcedureRecord>(*t);
+    if (!r) return;
+    ret = r->getReturnType(), list = r->getArgumentList();
+  } else if (t->kind() == LF_MFUNCTION) {
+    auto r = as<MemberFunctionRecord>(*t);
+    if (!r) return;
+    ret = r->getReturnType(), list = r->getArgumentList(), thisType = r->getThisType();
+  } else {
+    return;
+  }
+  auto [args, variadic] = types.args(list);
+  // Parameter names: S_LOCAL marked as parameters (optimized code), else
+  // the first register-relative locals when their types line up.
+  std::vector<std::string> names;
+  if (!proc.params.empty()) {
+    for (const auto &[n, ti] : proc.params)
+      names.push_back(n);
+  } else {
+    for (size_t i = 0; i < proc.regrels.size(); ++i) {
+      size_t argIndex = thisType.isNoneType() ? i : i - 1;
+      TypeIndex want = (!thisType.isNoneType() && i == 0) ? thisType
+                       : argIndex < args.size()           ? args[argIndex]
+                                                           : TypeIndex();
+      if (want.isNoneType() || proc.regrels[i].second != want)
+        break;
+      names.push_back(proc.regrels[i].first);
+    }
+  }
+  json::Array params;
+  size_t k = 0;
+  if (!thisType.isNoneType()) {
+    params.push_back(json::Object{{"name", k < names.size() ? names[k] : std::string("this")},
+                                  {"type", types.type(thisType)}});
+    ++k;
+  }
+  for (TypeIndex a : args) {
+    params.push_back(json::Object{{"name", k < names.size() ? names[k] : std::string()},
+                                  {"type", types.type(a)}});
+    ++k;
+  }
+  sink.addApplied("func:" + utohexstr(proc.addr, /*LowerCase=*/true),
+                  json::Object{{"func", json::Object{{"name", proc.name},
+                                                     {"params", std::move(params)},
+                                                     {"ret", types.type(ret)},
+                                                     {"variadic", variadic}}}});
+}
+
 } // namespace
 
 std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &image,
-                                             std::string &error) {
+                                             const TypeLibrary *platform, std::string &error) {
   std::unique_ptr<pdb::IPDBSession> session;
   if (Error e = pdb::NativeSession::createFromPdbPath(path, session)) {
     error = "cannot read the PDB: " + toString(std::move(e));
@@ -78,6 +607,26 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
   if (r.sectionRva.empty())
     imp.warnings.push_back("no section headers in the DBI stream: addresses unknown");
 
+  // Types (TPI) and, for the _ID procedure forms, function ids (IPI).
+  std::optional<PdbTypes> types;
+  dbg::TypeSink sink(platform, imp);
+  LazyRandomTypeCollection *ids = nullptr;
+  if (file.hasPDBTpiStream()) {
+    if (auto tpi = file.getPDBTpiStream()) {
+      tpi->buildHashMap();
+      types.emplace(PdbTypes{*tpi, tpi->typeCollection(), sink, platform, {}, {}});
+    } else {
+      imp.warnings.push_back("cannot read the type stream: " + toString(tpi.takeError()));
+    }
+  }
+  if (file.hasPDBIpiStream()) {
+    if (auto ipi = file.getPDBIpiStream())
+      ids = &ipi->typeCollection();
+    else
+      consumeError(ipi.takeError());
+  }
+  std::vector<std::pair<std::string, TypeIndex>> udts;
+
   // The symbol record stream: publics (decorated names by address) and
   // global data (linkers keep S_GDATA32 here, not in the modules).
   std::map<uint64_t, std::string> publics;
@@ -86,6 +635,13 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
   if (file.hasPDBSymbolStream()) {
     if (auto syms = file.getPDBSymbolStream()) {
       for (const CVSymbol &sym : syms->getSymbolArray()) {
+        if (sym.kind() == S_UDT) {
+          if (auto u = SymbolDeserializer::deserializeAs<UDTSym>(sym))
+            udts.push_back({u->Name.str(), u->Type});
+          else
+            consumeError(u.takeError());
+          continue;
+        }
         if (sym.kind() == S_GDATA32 || sym.kind() == S_LDATA32) {
           if (auto data = SymbolDeserializer::deserializeAs<DataSym>(sym))
             globalData.push_back(*data);
@@ -128,27 +684,78 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
       continue;
     }
     bool hadError = false;
+    // The procedure being read: scope depth, its type, parameter names.
+    unsigned depth = 0;
+    struct Proc {
+      uint64_t addr = 0;
+      std::string name;
+      TypeIndex type;
+      bool isId = false;
+      std::vector<std::pair<std::string, TypeIndex>> params, regrels;
+    };
+    std::optional<Proc> proc;
     for (const CVSymbol &sym : mod.symbols(&hadError)) {
       switch (sym.kind()) {
       case S_GPROC32:
       case S_LPROC32:
       case S_GPROC32_ID:
       case S_LPROC32_ID: {
-        auto proc = SymbolDeserializer::deserializeAs<ProcSym>(sym);
-        if (!proc) {
-          consumeError(proc.takeError());
+        ++depth;
+        auto p = SymbolDeserializer::deserializeAs<ProcSym>(sym);
+        if (!p) {
+          consumeError(p.takeError());
           break;
         }
-        auto a = r.address(proc->Segment, proc->CodeOffset);
+        auto a = r.address(p->Segment, p->CodeOffset);
         if (!a)
           break;
-        std::string name = proc->Name.str();
-        if (auto p = publics.find(*a); p != publics.end() && isCxxDecorated(p->second))
-          name = p->second;
-        r.add(*a, proc->CodeSize, name, true);
+        std::string name = p->Name.str();
+        if (auto pub = publics.find(*a); pub != publics.end() && isCxxDecorated(pub->second))
+          name = pub->second;
+        r.add(*a, p->CodeSize, name, true);
         named[*a] = true;
+        if (depth == 1)
+          proc = Proc{*a, p->Name.str(), p->FunctionType,
+                      sym.kind() == S_GPROC32_ID || sym.kind() == S_LPROC32_ID, {}, {}};
         break;
       }
+      case S_BLOCK32:
+      case S_THUNK32:
+      case S_INLINESITE:
+      case S_INLINESITE2:
+      case S_SEPCODE:
+      case S_WITH32:
+        ++depth;
+        break;
+      case S_END:
+      case S_PROC_ID_END:
+      case S_INLINESITE_END:
+        if (depth && --depth == 0 && proc) {
+          if (types)
+            prototype(*types, ids, *proc, sink);
+          proc.reset();
+        }
+        break;
+      case S_LOCAL:
+        if (proc && depth == 1)
+          if (auto l = SymbolDeserializer::deserializeAs<LocalSym>(sym);
+              l && (l->Flags & LocalSymFlags::IsParameter) != LocalSymFlags::None)
+            proc->params.push_back({l->Name.str(), l->Type});
+        break;
+      case S_REGREL32:
+        if (proc && depth == 1)
+          if (auto l = SymbolDeserializer::deserializeAs<RegRelativeSym>(sym))
+            proc->regrels.push_back({l->Name.str(), l->Type});
+        break;
+      case S_BPREL32:
+        if (proc && depth == 1)
+          if (auto l = SymbolDeserializer::deserializeAs<BPRelativeSym>(sym))
+            proc->regrels.push_back({l->Name.str(), l->Type});
+        break;
+      case S_UDT:
+        if (auto u = SymbolDeserializer::deserializeAs<UDTSym>(sym); u && depth == 0)
+          udts.push_back({u->Name.str(), u->Type});
+        break;
       case S_GDATA32:
       case S_LDATA32: {
         auto data = SymbolDeserializer::deserializeAs<DataSym>(sym);
@@ -187,5 +794,17 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
   for (const auto &[a, n] : publics)
     if (!named.count(a))
       r.add(a, 0, n, publicIsCode[a]);
+  if (types) {
+    for (const auto &[n, ti] : udts)
+      types->udt(n, ti);
+    // Every named record and enum (the Types pane shows them all).
+    for (std::optional<TypeIndex> ti = types->types.getFirst(); ti; ti = types->types.getNext(*ti)) {
+      CVType t = types->types.getType(*ti);
+      if (t.kind() == LF_STRUCTURE || t.kind() == LF_CLASS || t.kind() == LF_UNION ||
+          t.kind() == LF_ENUM || t.kind() == LF_INTERFACE)
+        types->type(*ti);
+    }
+  }
+  imp.entries = sink.finish();
   return imp;
 }

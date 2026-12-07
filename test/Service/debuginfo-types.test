@@ -1,0 +1,72 @@
+# Debug info, phase 3 (docs/debuginfo-design.md): types and prototypes from a
+# PDB and from DWARF, as a layer between the platform library and the
+# project's own types (which still win). The pseudo C defines the debug
+# types it uses after the #includes.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x.obj /out:%t/x.exe /pdb:%t/x.pdb
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/debuginfo.c -o %t/x.so
+
+# The prototype of check and the fields it reads, from either.
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=lift --tool-args='{"addr":"check","view":"c"}' | FileCheck %s --check-prefix=CHECK-FN
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"check","view":"c"}' | FileCheck %s --check-prefix=CHECK-FN
+# CHECK-FN: #include <stdint.h>
+# CHECK-FN-NEXT: // types from debug info
+# CHECK-FN: struct config { // 32 bytes
+# CHECK-FN-NEXT: int version; // +0x0
+# CHECK-FN-NEXT: unsigned int flags; // +0x4
+# CHECK-FN-NEXT: char name[16]; // +0x8
+# CHECK-FN-NEXT: struct config *next; // +0x18
+# CHECK-FN: int check(struct config *c, int i) {
+# CHECK-FN: c->version + {{.*}}c->name[{{.*}}i & 0xf{{.*}}] + (c->flags & 4)
+
+# Enums, bit-fields, a const pointer parameter; DWARF also keeps the typedef
+# and the anonymous union (CodeView has no typedef record for config_t and
+# lists the union's members in the struct).
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=lift --tool-args='{"addr":"classify","view":"c"}' | FileCheck %s --check-prefixes=CLASSIFY,CLASSIFY-PDB
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"classify","view":"c"}' | FileCheck %s --check-prefixes=CLASSIFY,CLASSIFY-DWARF
+# CLASSIFY-DWARF: typedef struct config config_t;
+# CLASSIFY: enum mode {
+# CLASSIFY-NEXT: MODE_OFF = 0,
+# CLASSIFY-NEXT: MODE_ON = 4,
+# CLASSIFY-NEXT: MODE_AUTO = -1,
+# CLASSIFY: struct packet { // 8 bytes
+# CLASSIFY-NEXT: unsigned int kind : 3; // +0x0
+# CLASSIFY-NEXT: unsigned int live : 1; // +0x0 bit 3
+# CLASSIFY-NEXT: unsigned int len : 12; // +0x0 bit 4
+# CLASSIFY-DWARF-NEXT: union {
+# CLASSIFY-NEXT: int i; // +0x4
+# CLASSIFY-NEXT: float f; // +0x4
+# CLASSIFY-PDB: int classify(const struct config *c, enum mode m, struct packet *p) {
+# CLASSIFY-DWARF: int classify(const config_t *c, enum mode m, struct packet *p) {
+# CLASSIFY: c->flags
+
+# The type lookups see them.
+# RUN: kraftwerk-server %t/x.so --tool=lookup_type --tool-args='{"name":"config_t"}' | FileCheck %s --check-prefix=LOOKUP
+# LOOKUP: typedef struct config config_t; // 32 bytes
+# LOOKUP-NEXT: struct config { // 32 bytes
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=lookup_type --tool-args='{"name":"enum mode"}' | FileCheck %s --check-prefix=ENUM
+# ENUM: enum mode {
+# ENUM: MODE_AUTO = -1,
+
+# The project's own declarations win over debug types; without them the
+# debug type is back.
+# RUN: kraftwerk-server %t/x.so --tool=define_types --tool-args='{"text":"struct config { int a; int b; };"}' | FileCheck %s --check-prefix=DECLARED
+# DECLARED: declared 1: struct config
+# RUN: kraftwerk-server %t/x.so --tool=lookup_type --tool-args='{"name":"struct config"}' | FileCheck %s --check-prefix=USERWINS
+# USERWINS: struct config { // 8 bytes
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"check","view":"c"}' | FileCheck %s --check-prefix=BOTH
+# BOTH: // the project's types and types from debug info
+# RUN: kraftwerk-server %t/x.so --tool=define_types --tool-args='{"text":""}'
+# RUN: kraftwerk-server %t/x.so --tool=lookup_type --tool-args='{"name":"struct config"}' | FileCheck %s --check-prefix=DEBUGBACK
+# DEBUGBACK: struct config { // 32 bytes
+
+# A user prototype wins over the debug one.
+# RUN: kraftwerk-server %t/x.so --tool=apply_type --tool-args='{"target":"check","decl":"int check(void *cfg, int index)"}'
+# RUN: kraftwerk-server %t/x.so --tool=lift --tool-args='{"addr":"check","view":"c"}' | FileCheck %s --check-prefix=USERPROTO
+# USERPROTO: int check(void *cfg, int index) {
+
+# Unloaded: no debug types.
+# RUN: kraftwerk-server %t/x.so --tool=unload_debug_info
+# RUN: kraftwerk-server %t/x.so --tool=lookup_type --tool-args='{"name":"struct config"}' | FileCheck %s --check-prefix=GONE
+# GONE: no type named struct config

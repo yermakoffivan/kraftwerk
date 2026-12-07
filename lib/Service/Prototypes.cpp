@@ -240,7 +240,7 @@ std::optional<Prototype> PrototypeDB::functionAt(uint64_t addr) const {
   const json::Value *ret = f->get("ret");
   p.ret = ret ? ctypeOf(*lib, *ret, true) : CType{"void", CType::Void, 0, false};
   p.variadic = f->getBoolean("variadic").value_or(false);
-  p.source = "user";
+  p.source = lib->origin(TypeLibrary::Applied, "func:" + llvm::utohexstr(addr, true)).str();
   if (const json::Array *ps = f->getArray("params"))
     for (const json::Value &pv : *ps)
       if (const json::Object *po = pv.getAsObject())

@@ -1,9 +1,9 @@
 # Debug info: PDB and DWARF (plan)
 
-Status: phases 1-2 done (2026-12-07); phases 3-6 open. Read
+Status: phases 1-3 done (2026-12-07); phases 4-6 open. Read
 `docs/HANDOVER.md`, then `docs/types-design.md` (Phase 7: overlays, applied
 types), then this. What was built differs from the plan below in a few
-places; see "Phase 1 as built" and "Phase 2 as built".
+places; see the "Phase N as built" sections.
 
 ## Goal
 
@@ -486,6 +486,68 @@ to load it. An explicit request by the user through the agent is fine.
 - Not done yet: the Functions pane does not tag where a name came from;
   data references into a global (`[g_cfg+0xb]`) still show as
   `loc_ADDR` (only exact starts are named).
+
+## Phase 3 as built (2026-12-07)
+
+- `DebugInfo/TypeSink.h` (in `Import.cpp`): the lines of the debug layer,
+  shared by both readers. A named type the **platform library defines is
+  not redefined** (its headers, constant sets and #includes stay; only an
+  `opaque` platform declaration is replaced). Builtins map to the
+  platform's names by class, sign and size (`long` stays `long` on
+  Windows); missing ones (`_Bool` on Linux) are added as builtin lines.
+  Names with `"`, `\` or newlines are skipped and counted.
+- DWARF (`DwarfTypes` in `DwarfImport.cpp`): base types, pointers and
+  references, const (volatile, restrict, atomic dropped), typedefs,
+  structs / classes / unions (members, DWARF 4-5 `data_bit_offset` and
+  DWARF 2-3 `bit_offset`, `DW_OP_plus_uconst` locations, inheritance as a
+  member named after the base, static members skipped, align from
+  `DW_AT_alignment` or the members), enums, multi-dimensional arrays,
+  subroutine types; C++ names qualified through namespace and class
+  parents; declarations resolved to the definition by (kind, qualified
+  name). Prototypes for subprograms in the image: parameters from the
+  DIE or its abstract origin / specification, unspecified parameters →
+  variadic. Every named type is converted, used or not.
+- PDB (`PdbTypes` in `PdbImport.cpp`): simple types (`T_INT4`,
+  `T_64PUCHAR`, `wchar_t`, `HRESULT` through the platform typedef),
+  `LF_POINTER` (pointers to members → `void *`), `LF_MODIFIER` (const),
+  `LF_ARRAY` (total size / element size), `LF_PROCEDURE`,
+  `LF_MFUNCTION` (this first), `LF_STRUCTURE` / `LF_CLASS` /
+  `LF_UNION` (forward references through `findFullDeclForForwardRef`;
+  `LF_BITFIELD`; base classes), `LF_ENUM` (values signed by the
+  underlying type). Typedefs from `S_UDT` (global and module streams)
+  unless they only repeat the record's name. Prototypes: the procedure's
+  type (through the IPI `LF_FUNC_ID` for the `_ID` forms); parameter
+  names from `S_LOCAL` with the parameter flag, else from the first
+  `S_REGREL32` / `S_BPREL32` whose types line up with the arguments.
+- **CodeView limits seen:** clang emits no `S_UDT` for a typedef only used
+  in a parameter (`config_t` comes out as `struct config`), and an
+  anonymous union's members are listed in the enclosing struct.
+- Layering (`SessionTypes.cpp`): `setDebugLibrary` registers
+  `PLATFORM+debug.N`; `rebuildUserTypes` parses the user's declarations
+  over it and names the user overlay `PLATFORM+debug.N+user.M`; with no
+  user types the images are routed to the debug overlay. Prototypes,
+  applied variables and typed calls see the chain through the existing
+  overlay lookups.
+- `TypeLibrary::origin(kind, name)` → `user` / `debug` / `platform` (by
+  the last part of the owning overlay's name) and `platformBase()`. Used
+  by the Types pane (`debug` mark, "linux-x64 + debug info + project
+  types"), `Prototype::source` of applied prototypes, and
+  `makeSelfContained(..., nonPlatformOnly)`, which defines user and debug
+  types after the #includes under "// types from debug info" (or "the
+  project's types and types from debug info").
+- Fixed on the way: a function with an applied prototype but no symbol
+  crashed `rewriteStateCalls` (also reachable with Phase 7's
+  `apply_type` on stripped code); `lookup_type` printed `enum enum X` and
+  a record reached through a typedef under the typedef's name.
+- `kLiftFormat` 6.
+- Test: `test/Service/debuginfo-types.test` (check's prototype and fields
+  from PDB and DWARF; enum with a negative value, bit-fields, the
+  anonymous union, a const pointer parameter, the typedef from DWARF;
+  `lookup_type`; user declarations and a user prototype win; unload).
+- Open: the printer names the last union member at an offset (`p->f` for
+  an int load of `p->i`); choosing by the access's type needs the type at
+  the `fieldAt` call sites. C++ classes (methods, `this`, templates) are
+  converted but not tested yet.
 
 ## Open points to settle while implementing
 

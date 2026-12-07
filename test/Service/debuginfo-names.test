@@ -24,7 +24,7 @@
 # PDBNAMES-DAG: 0x{{[0-9a-f]+}}  mainCRTStartup  size=
 # RUN: kraftwerk-server %t/pe/x.exe --debug-info=auto --tool=debug_info | FileCheck %s --check-prefix=PDBSTATUS
 # PDBSTATUS: debug info: PDB (loaded)
-# PDBSTATUS: loaded: PDB: {{.*}}x.pdb: 5 functions, 2 globals
+# PDBSTATUS: loaded: PDB: {{.*}}x.pdb: 6 functions, 2 globals
 # RUN: kraftwerk-server %t/pe/x.exe --pdb=%t/pe/x.pdb --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=PDBLIFT
 # PDBLIFT: use_local(
 # PDBLIFT: init(
@@ -39,7 +39,7 @@
 # Loading through the agent is kept in the project: a later open (ask)
 # loads it again. A user name still wins over the debug name.
 # RUN: kraftwerk-server %t/pe/x.exe --tool=load_debug_info | FileCheck %s --check-prefix=LOAD
-# LOAD: loaded PDB: {{.*}}x.pdb: 5 functions, 2 globals
+# LOAD: loaded PDB: {{.*}}x.pdb: 6 functions, 2 globals
 # RUN: kraftwerk-server %t/pe/x.exe --tool=debug_info | FileCheck %s --check-prefix=PDBSTATUS
 # RUN: kraftwerk-server %t/pe/x.exe --tool=rename --tool-args='{"addr":"check","name":"validate"}'
 # RUN: kraftwerk-server %t/pe/x.exe --tool=list_functions | FileCheck %s --check-prefix=USERWINS
@@ -84,7 +84,7 @@
 # DWARFNAMES-DAG: use_local  size=
 # RUN: kraftwerk-server %t/elf/x-stripped.so --tool=debug_info | FileCheck %s --check-prefix=DWARFSTATUS
 # DWARFSTATUS: debug info: DWARF (loaded)
-# DWARFSTATUS: loaded: DWARF: {{.*}}x.debug: 4 functions, 2 globals
+# DWARFSTATUS: loaded: DWARF: {{.*}}x.debug: 5 functions, 2 globals
 # RUN: kraftwerk-server %t/elf/x-stripped.so --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=DWARFLIFT
 # DWARFLIFT: use_local(
 # DWARFLIFT: init(

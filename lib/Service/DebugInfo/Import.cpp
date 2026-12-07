@@ -6,6 +6,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/DebugInfo.h"
+#include "TypeSink.h"
+#include "kraftwerk/Service/CDecl.h"
+#include "kraftwerk/Service/TypeLibrary.h"
 
 #include "kraftwerk/Support/BinaryImage.h"
 
@@ -14,6 +17,7 @@
 using namespace llvm;
 using namespace kraftwerk;
 using namespace kraftwerk::service;
+namespace json = llvm::json;
 
 unsigned DebugImport::functions() const {
   return unsigned(count_if(symbols, [](const Symbol &s) { return s.isFunction; }));
@@ -47,10 +51,11 @@ void dbg::finishSymbols(DebugImport &imp) {
 std::optional<DebugImport> service::importDebugInfo(const DebugLocation &loc, StringRef path,
                                                     const BinaryImage &image, std::string &error) {
   std::optional<DebugImport> imp;
+  const TypeLibrary *platform = TypeLibrary::get(platformLibraryName(image));
   if (loc.kind == DebugLocation::Kind::Pdb)
-    imp = dbg::importPdb(path, image, error);
+    imp = dbg::importPdb(path, image, platform, error);
   else if (loc.kind == DebugLocation::Kind::Dwarf)
-    imp = dbg::importDwarf(path, image, error);
+    imp = dbg::importDwarf(path, image, platform, error);
   else
     error = "the binary names no debug info";
   if (!imp)
@@ -67,4 +72,102 @@ std::optional<DebugImport> service::importDebugInfo(const DebugLocation &loc, St
     imp->warnings.push_back(std::to_string(dropped) + " symbols outside the image skipped");
   dbg::finishSymbols(*imp);
   return imp;
+}
+
+//===----------------------------------------------------------------------===//
+// TypeSink
+//===----------------------------------------------------------------------===//
+
+bool dbg::goodName(StringRef name) {
+  return !name.empty() && name.find_first_of("\"\\\n") == StringRef::npos;
+}
+
+bool dbg::TypeSink::claimedOrPlatform(StringRef name) const {
+  if (claimed.count(name.str()))
+    return true;
+  if (!plat)
+    return false;
+  const json::Value *d = plat->definition(name);
+  const json::Object *o = d ? d->getAsObject() : nullptr;
+  return o && !o->get("opaque");
+}
+
+bool dbg::TypeSink::wants(StringRef name) {
+  if (!goodName(name)) {
+    ++badNames;
+    return false;
+  }
+  return !claimedOrPlatform(name);
+}
+
+void dbg::TypeSink::defineType(StringRef name, json::Value def) {
+  claimed.insert(name.str());
+  lines[{"type", name.str()}] = libraryLine("type", name, json::Object{{"def", std::move(def)}});
+}
+
+void dbg::TypeSink::addApplied(StringRef key, json::Object rest) {
+  lines[{"applied", key.str()}] = libraryLine("applied", key, rest);
+}
+
+unsigned dbg::TypeSink::pointerSize() const { return plat ? plat->pointerSize() : 8; }
+
+std::string dbg::TypeSink::builtin(Class cls, bool isSigned, uint64_t size, StringRef preferred) {
+  auto matches = [&](StringRef name) {
+    if (!plat)
+      return false;
+    const json::Value *d = plat->definition(name);
+    const json::Object *o = d ? d->getAsObject() : nullptr;
+    const json::Object *b = o ? o->getObject("builtin") : nullptr;
+    if (!b)
+      return false;
+    StringRef c = b->getString("class").value_or("");
+    bool wantInt = cls == Class::Int || cls == Class::Char || cls == Class::Bool;
+    if (uint64_t(b->getInteger("size").value_or(-1)) != size)
+      return false;
+    if (cls == Class::Void)
+      return c == "void";
+    if (cls == Class::FP)
+      return c == "fp";
+    return wantInt && c == "int" &&
+           (cls == Class::Char || cls == Class::Bool || b->getBoolean("signed").value_or(false) == isSigned);
+  };
+  if (!preferred.empty() && matches(preferred))
+    return preferred.str();
+  std::string name;
+  switch (cls) {
+  case Class::Void: name = "void"; break;
+  case Class::Bool: name = "_Bool"; break;
+  case Class::Char: name = "char"; break;
+  case Class::FP:
+    name = size == 4 ? "float" : size == 8 ? "double" : size == 2 ? "_Float16" : "long double";
+    if (size > 8 && !matches(name))
+      name = "__float128";
+    break;
+  case Class::Int: {
+    static const char *s[] = {"signed char", "short", "int", "long long", "__int128"};
+    static const char *u[] = {"unsigned char", "unsigned short", "unsigned int",
+                              "unsigned long long", "unsigned __int128"};
+    unsigned i = size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : size == 8 ? 3 : 4;
+    name = isSigned ? s[i] : u[i];
+    break;
+  }
+  }
+  if (!matches(name) && !claimed.count(name)) {
+    json::Object b{{"class", cls == Class::FP ? "fp" : cls == Class::Void ? "void" : "int"},
+                   {"size", int64_t(size)}};
+    if (cls != Class::FP && cls != Class::Void)
+      b["signed"] = cls == Class::Bool ? false : isSigned;
+    if (!plat || !plat->definition(name))
+      defineType(name, json::Object{{"builtin", std::move(b)}});
+  }
+  return name;
+}
+
+std::string dbg::TypeSink::finish() {
+  if (badNames)
+    warn(std::to_string(badNames) + " type names the type library cannot hold skipped");
+  std::string out;
+  for (const auto &[k, line] : lines)
+    out += line + "\n";
+  return out;
 }

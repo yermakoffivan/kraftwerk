@@ -197,7 +197,11 @@ public:
 private:
   /// Builds and registers the overlay, routes the images to it.
   void rebuildUserTypes();
-  std::string userLibrary; // registered overlay name (empty: none)
+  std::string userLibrary; // the library the images are routed to (empty: the platform's)
+  std::string debugLibrary; // registered debug overlay (empty: none)
+  /// Builds and registers the debug overlay of `entries` (empty: none) and
+  /// rebuilds the user types over it.
+  void setDebugLibrary(const std::string &entries);
   mutable std::mutex typesMu;
 
 public:

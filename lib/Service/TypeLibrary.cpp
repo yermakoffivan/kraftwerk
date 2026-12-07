@@ -232,6 +232,19 @@ void TypeLibrary::load(std::string text) {
     loadError = "no header line";
 }
 
+llvm::StringRef TypeLibrary::origin(Kind k, llvm::StringRef name) const {
+  for (const TypeLibrary *l = this; l; l = l->base) {
+    if (!l->own(k, name))
+      continue;
+    if (!l->base)
+      return "platform";
+    // Overlays are named PLATFORM+debug.N(+user.M): the last part says.
+    llvm::StringRef last = llvm::StringRef(l->libName).rsplit('+').second;
+    return last.starts_with("debug.") ? "debug" : "user";
+  }
+  return "";
+}
+
 const json::Object *TypeLibrary::entry(Kind k, llvm::StringRef name) const {
   auto it = index[k].find(name);
   if (it == index[k].end())

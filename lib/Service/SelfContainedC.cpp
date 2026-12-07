@@ -106,7 +106,8 @@ bool isStandardHeader(llvm::StringRef h) {
 } // namespace
 
 void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64_t> &lineAddrs,
-                                           const TypeLibrary &lib, bool userOnly) {
+                                           const TypeLibrary &lib, bool nonPlatformOnly) {
+  bool userOnly = nonPlatformOnly;
   // The lines; the library's #includes go.
   std::vector<std::string> lines;
   for (llvm::StringRef rest = text; !rest.empty();) {
@@ -139,7 +140,10 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
   // What the code uses from the library.
   // User only: the overlay's own entries (the platform's come from the
   // #includes).
-  auto wanted = [&](TypeLibrary::Kind k, llvm::StringRef id) { return !userOnly || lib.own(k, id); };
+  // (and debug info's: neither has headers to include).
+  auto wanted = [&](TypeLibrary::Kind k, llvm::StringRef id) {
+    return !userOnly || lib.origin(k, id) == "user" || lib.origin(k, id) == "debug";
+  };
   auto isType = [&](llvm::StringRef id) {
     const json::Value *d = lib.definition(id);
     const json::Object *o = d ? d->getAsObject() : nullptr;
@@ -318,7 +322,12 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
   if (userOnly) {
     if (defs.empty() && constValues.empty() && decls.empty() && forward.empty())
       return;
-    out.push_back("// the project's types");
+    bool hasUser = false, hasDebug = false;
+    for (const TypeLibrary *l = &lib; l->baseLibrary(); l = l->baseLibrary())
+      (llvm::StringRef(l->name()).rsplit('+').second.starts_with("debug.") ? hasDebug : hasUser) = true;
+    out.push_back(hasUser && hasDebug ? "// the project's types and types from debug info"
+                  : hasDebug          ? "// types from debug info"
+                                      : "// the project's types");
   } else {
     // NULL, wchar_t and size_t come from stddef.h (windows.h had it).
     bool hasStddef = false;
@@ -326,7 +335,7 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
       hasStddef |= llvm::StringRef(l).trim() == "#include <stddef.h>";
     if (!hasStddef)
       out.push_back("#include <stddef.h>");
-    std::string libName = lib.baseLibrary() ? lib.baseLibrary()->name() : lib.name();
+    std::string libName = lib.platformBase().name();
     out.push_back("// self-contained: what this code uses from the " + libName + " type library");
   }
   for (const std::string &f : forward)

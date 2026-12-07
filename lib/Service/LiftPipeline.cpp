@@ -3065,7 +3065,13 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       // name for it).
       if (conv != Convention::None)
         if (auto own = ownPrototype(image, a, conv)) {
-          std::string sym = *image.symbolAt(a);
+          // A prototype applied to (or from debug info for) a function
+          // without a symbol: the user's or the prototype's name.
+          std::string sym = image.symbolAt(a).value_or("");
+          if (sym.empty())
+            sym = !user.empty() ? sanitize(user)
+                  : !own->name.empty() ? own->name
+                                       : "sub_" + llvm::utohexstr(a, true);
           // The user's name if they gave one, else the readable qualified
           // name ("QMutex::lock").
           std::string callName = !user.empty() && user != sym ? sanitize(user)
@@ -4130,7 +4136,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
         // #includes (the platform's come from those).
         if (const TypeLibrary *lib = PrototypeDB::forImage(image).library();
             lib && lib->baseLibrary())
-          makeSelfContained(pc.text, pc.lineAddrs, *lib, /*userOnly=*/true);
+          makeSelfContained(pc.text, pc.lineAddrs, *lib, /*nonPlatformOnly=*/true);
         res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
       }
     res.llvmOpt = printLLVM(*optMod, base);

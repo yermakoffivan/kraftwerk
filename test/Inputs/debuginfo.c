@@ -28,6 +28,26 @@ int use_local(int i) {
   return local.flags + local.name[i & 15];
 }
 
+// Types: a typedef, an enum, bit-fields and an anonymous union.
+typedef struct config config_t;
+enum mode { MODE_OFF, MODE_ON = 4, MODE_AUTO = -1 };
+struct packet {
+  unsigned kind : 3;
+  unsigned live : 1;
+  unsigned len : 12;
+  union {
+    int i;
+    float f;
+  };
+};
+
+int classify(const config_t *c, enum mode m, struct packet *p) {
+  return m == MODE_ON ? c->flags + p->len : p->kind + p->i;
+}
+
 #ifdef _WIN32
-int mainCRTStartup(void) { return check(&g_cfg, 3) + use_global(1) + use_local(2); }
+int mainCRTStartup(void) {
+  struct packet p = {1, 1, 20, {7}};
+  return check(&g_cfg, 3) + use_global(1) + use_local(2) + classify(&g_cfg, MODE_ON, &p);
+}
 #endif

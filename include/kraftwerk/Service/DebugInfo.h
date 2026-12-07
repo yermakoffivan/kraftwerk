@@ -22,6 +22,7 @@ class BinaryImage;
 }
 
 namespace kraftwerk::service {
+class TypeLibrary;
 
 /// Where to look besides the binary's own directory.
 struct LocateOptions {
@@ -118,9 +119,9 @@ std::optional<DebugImport> importDebugInfo(const DebugLocation &loc, llvm::Strin
 
 namespace dbg {
 std::optional<DebugImport> importPdb(llvm::StringRef path, const BinaryImage &image,
-                                     std::string &error);
+                                     const TypeLibrary *platform, std::string &error);
 std::optional<DebugImport> importDwarf(llvm::StringRef path, const BinaryImage &image,
-                                       std::string &error);
+                                       const TypeLibrary *platform, std::string &error);
 /// Sorts by address and keeps one symbol per address (functions first,
 /// then the first name seen).
 void finishSymbols(DebugImport &imp);

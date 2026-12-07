@@ -159,10 +159,12 @@ std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool
     layer->byName.emplace(imp->symbols[i].name, imp->symbols[i].addr);
   }
   layer->imp = std::make_shared<const DebugImport>(std::move(*imp));
+  std::string entries = layer->imp->entries;
   {
     std::lock_guard<std::mutex> g(debugMu);
     debugLay = std::move(layer);
   }
+  setDebugLibrary(entries);
   if (remember) {
     json::Object o{{"state", "loaded"}};
     if (!path.empty())
@@ -183,6 +185,7 @@ void Session::unloadDebugInfo(bool remember) {
     std::lock_guard<std::mutex> g(debugMu);
     debugLay.reset();
   }
+  setDebugLibrary("");
   if (remember)
     declineDebugInfo();
   clearLifts();

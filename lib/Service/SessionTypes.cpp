@@ -116,36 +116,58 @@ void Session::rebuildUserTypes() {
   auto applied = appliedTypes();
   auto img = image();
   std::lock_guard<std::mutex> g(typesMu);
+  // The chain: platform <- debug info (if loaded) <- user types.
+  const TypeLibrary *plat = platformLibrary(*img);
+  const TypeLibrary *base = debugLibrary.empty() ? plat : TypeLibrary::get(debugLibrary);
   if (text.empty() && applied.empty()) {
-    userLibrary.clear();
-    setTypeLibraryFor(&original, "");
-    setTypeLibraryFor(img.get(), "");
+    userLibrary = debugLibrary;
+    setTypeLibraryFor(&original, debugLibrary);
+    setTypeLibraryFor(img.get(), debugLibrary);
     return;
   }
-  const TypeLibrary *plat = platformLibrary(*img);
-  if (!plat)
+  if (!base)
     return;
-  CDeclResult r = parseCDeclarations(text, *plat);
+  CDeclResult r = parseCDeclarations(text, *base);
   std::string entries = r.entries;
-  auto user = TypeLibrary::overlay(entries, *plat, "user");
+  auto user = TypeLibrary::overlay(entries, *base, "user");
   for (const auto &[key, a] : applied) {
     std::string extra, error;
     if (auto line = appliedLine(key, a, *user, extra, error))
       entries += extra + *line + "\n";
   }
   static std::atomic<unsigned> serial{0};
-  std::string name = plat->name() + "+user." + std::to_string(++serial);
-  TypeLibrary::add(TypeLibrary::overlay(entries, *plat, name));
+  std::string name = base->name() + "+user." + std::to_string(++serial);
+  TypeLibrary::add(TypeLibrary::overlay(entries, *base, name));
   userLibrary = name;
   setTypeLibraryFor(&original, name);
   setTypeLibraryFor(img.get(), name);
 }
 
+void Session::setDebugLibrary(const std::string &entries) {
+  auto img = image();
+  {
+    std::lock_guard<std::mutex> g(typesMu);
+    debugLibrary.clear();
+    if (const TypeLibrary *plat = platformLibrary(*img); plat && !entries.empty()) {
+      static std::atomic<unsigned> serial{0};
+      std::string name = plat->name() + "+debug." + std::to_string(++serial);
+      TypeLibrary::add(TypeLibrary::overlay(entries, *plat, name));
+      debugLibrary = name;
+    }
+  }
+  rebuildUserTypes();
+}
+
 CDeclResult Session::setUserTypes(const std::string &text) {
   auto img = image();
   CDeclResult r;
-  if (const TypeLibrary *plat = platformLibrary(*img))
-    r = parseCDeclarations(text, *plat);
+  const TypeLibrary *base = nullptr;
+  {
+    std::lock_guard<std::mutex> g(typesMu);
+    base = debugLibrary.empty() ? platformLibrary(*img) : TypeLibrary::get(debugLibrary);
+  }
+  if (base)
+    r = parseCDeclarations(text, *base);
   setExtra("user_types", jsonText(text));
   rebuildUserTypes();
   clearLifts();
