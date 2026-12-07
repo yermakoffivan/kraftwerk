@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, type DebugCandidate, type DebugInfo } from '../api';
-import { getState, setState } from '../store';
+import { getState, setState, setStatus, userTypesChanged } from '../store';
 import { Modal } from './Dialogs';
 
 const close = () => setState({ dialog: null });
@@ -14,7 +14,7 @@ function updateSession(d: DebugInfo) {
 /** Debug info (docs/debuginfo-design.md): where the binary's PDB or DWARF
  *  is, every file looked at, and Load / Not now / Choose file. Opened once
  *  per project for a PE that names a PDB, from the status bar, the toolbar
- *  and ?dialog=debuginfo. Loading is not implemented yet (phase 2). */
+ *  and ?dialog=debuginfo. Loading refreshes names, functions and the lift. */
 export function DebugInfoDialog() {
   const [info, setInfo] = useState<DebugInfo | null>(null);
   const [path, setPath] = useState('');
@@ -29,6 +29,19 @@ export function DebugInfoDialog() {
     try { updateSession(await api.declineDebugInfo()); close(); }
     catch (e: any) { setErr(String(e.message ?? e)); }
   };
+  const [busy, setBusy] = useState(false);
+  const run = async (f: () => Promise<DebugInfo>, done: string) => {
+    setBusy(true);
+    try {
+      const d = await f();
+      setInfo(d); updateSession(d); setErr('');
+      await userTypesChanged();
+      setStatus(done + (d.loaded ? `: ${d.loaded.functions} functions, ${d.loaded.globals} globals` : ''));
+    } catch (e: any) { setErr(String(e.message ?? e)); }
+    finally { setBusy(false); }
+  };
+  const load = (p?: string, force?: boolean) => run(() => api.loadDebugInfo(p, force), 'Debug info loaded');
+  const unload = () => run(() => api.unloadDebugInfo(), 'Debug info unloaded');
   const check = async () => {
     if (!path.trim()) return;
     try { setChecked(await api.checkDebugFile(path.trim())); setErr(''); }
@@ -60,7 +73,10 @@ export function DebugInfoDialog() {
       {!info && !err && <div className="hint">Looking…</div>}
       {info && <>
         <div>{summary}</div>
-        {info.kind !== 'none' && <div className="hint">{stateText[info.state] ?? info.state}{info.source ? ` ${info.source}` : ''}</div>}
+        {info.kind !== 'none' && <div className="hint">{stateText[info.state] ?? info.state}{info.source && info.state !== 'loaded' ? ` ${info.source}` : ''}</div>}
+        {info.error && <div className="error-box">Loading failed: {info.error}</div>}
+        {info.loaded && <div className="hint">{info.loaded.source}: {info.loaded.functions} functions, {info.loaded.globals} globals</div>}
+        {info.loaded && info.loaded.warnings.length > 0 && <div className="error-box">{info.loaded.warnings.join('\n')}</div>}
         {info.found.length > 0 && <>
           <div className="hint" style={{ marginTop: 8 }}>Where it looked</div>
           <div className="applied-types mono">
@@ -79,7 +95,10 @@ export function DebugInfoDialog() {
                    onKeyDown={(e) => { if (e.key === 'Enter') void check(); }} />
             <button className="btn" onClick={check} disabled={!path.trim()}>Check</button>
           </div>
-          {checked && <div className={checked.matches ? 'hint' : 'error-box'}>{checked.path}: {checked.matches ? 'matches' : checked.note}</div>}
+          {checked && <div className={checked.matches ? 'hint' : 'error-box'}>{checked.path}: {checked.matches ? 'matches' : checked.note}
+            {' '}<button className="btn" disabled={busy} onClick={() => load(checked.path, !checked.matches)}
+                         title={checked.matches ? 'Load this file' : 'Types are often still right, addresses may not be'}>
+              {checked.matches ? 'Load this file' : 'Load anyway'}</button></div>}
         </>}
       </>}
       {err && <div className="error-box">{err}</div>}
@@ -88,7 +107,11 @@ export function DebugInfoDialog() {
           <button className="btn" onClick={decline} title="Don't ask again for this project">Not now</button>}
         <span style={{ flex: 1 }} />
         <button className="btn" onClick={close}>Close</button>
-        <button className="btn primary" disabled title="Loading debug info comes in the next version">Load</button>
+        {info?.state === 'loaded'
+          ? <><button className="btn" disabled={busy} onClick={() => load(info.loaded?.path)} title="Read the file again">Reload</button>
+              <button className="btn" disabled={busy} onClick={unload} title="Drop names and starts from debug info; kept for this project">Unload</button></>
+          : <button className="btn primary" disabled={busy || !info?.source} onClick={() => load()}
+                    title={info?.source ? `Load ${info.source}` : 'No matching file found: choose one'}>{busy ? 'Loading…' : 'Load'}</button>}
       </div>
     </Modal>
   );

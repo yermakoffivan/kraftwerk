@@ -1,0 +1,90 @@
+# Debug info, phase 2 (docs/debuginfo-design.md): names, function starts and
+# extents from a PDB and from DWARF; user names still win; loading and
+# unloading are kept in the project.
+# RUN: rm -rf %t && mkdir -p %t/pe %t/other %t/elf
+
+# PE without symbols: the lifter's names until the PDB is loaded. In the
+# default mode (ask) a PDB is offered, not loaded.
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/pe/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/pe/x.obj /out:%t/pe/x.exe /pdb:%t/pe/x.pdb
+# RUN: kraftwerk-server %t/pe/x.exe --tool=list_functions | FileCheck %s --check-prefix=NOPDB
+# NOPDB-NOT: check
+# NOPDB: sub_{{[0-9a-f]+}}
+# RUN: kraftwerk-server %t/pe/x.exe --tool=debug_info | FileCheck %s --check-prefix=ASK
+# ASK: debug info: PDB (available)
+# ASK-NOT: loaded:
+
+# --debug-info=auto loads it: procedures with their extents (from the PDB,
+# not the walk), and the names in lifts.
+# RUN: kraftwerk-server %t/pe/x.exe --debug-info=auto --tool=list_functions | FileCheck %s --check-prefix=PDBNAMES
+# PDBNAMES-DAG: 0x{{[0-9a-f]+}}  init  size=
+# PDBNAMES-DAG: 0x{{[0-9a-f]+}}  check  size=
+# PDBNAMES-DAG: 0x{{[0-9a-f]+}}  use_global  size=
+# PDBNAMES-DAG: 0x{{[0-9a-f]+}}  use_local  size=
+# PDBNAMES-DAG: 0x{{[0-9a-f]+}}  mainCRTStartup  size=
+# RUN: kraftwerk-server %t/pe/x.exe --debug-info=auto --tool=debug_info | FileCheck %s --check-prefix=PDBSTATUS
+# PDBSTATUS: debug info: PDB (loaded)
+# PDBSTATUS: loaded: PDB: {{.*}}x.pdb: 5 functions, 2 globals
+# RUN: kraftwerk-server %t/pe/x.exe --pdb=%t/pe/x.pdb --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=PDBLIFT
+# PDBLIFT: use_local(
+# PDBLIFT: init(
+# The extent is the procedure's length (llvm-pdbutil prints it as "code size").
+# RUN: llvm-pdbutil dump --symbols %t/pe/x.pdb > %t/pe/symbols.txt
+# RUN: kraftwerk-server %t/pe/x.exe --debug-info=auto --tool=list_functions --tool-args='{"filter":"use_local"}' >> %t/pe/symbols.txt
+# RUN: FileCheck %s --check-prefix=EXTENT < %t/pe/symbols.txt
+# EXTENT: `use_local`
+# EXTENT-NEXT: code size = [[SIZE:[0-9]+]]
+# EXTENT: use_local  size=[[SIZE]] insns=
+
+# Loading through the agent is kept in the project: a later open (ask)
+# loads it again. A user name still wins over the debug name.
+# RUN: kraftwerk-server %t/pe/x.exe --tool=load_debug_info | FileCheck %s --check-prefix=LOAD
+# LOAD: loaded PDB: {{.*}}x.pdb: 5 functions, 2 globals
+# RUN: kraftwerk-server %t/pe/x.exe --tool=debug_info | FileCheck %s --check-prefix=PDBSTATUS
+# RUN: kraftwerk-server %t/pe/x.exe --tool=rename --tool-args='{"addr":"check","name":"validate"}'
+# RUN: kraftwerk-server %t/pe/x.exe --tool=list_functions | FileCheck %s --check-prefix=USERWINS
+# USERWINS: validate  size=
+# USERWINS-NOT: check  size=
+
+# Unloading goes back to the lifter's names (the user's stay) and is kept
+# ("declined"); the agent then loads only when the user asks.
+# RUN: kraftwerk-server %t/pe/x.exe --tool=unload_debug_info | FileCheck %s --check-prefix=UNLOAD
+# UNLOAD: unloaded
+# RUN: kraftwerk-server %t/pe/x.exe --tool=list_functions | FileCheck %s --check-prefix=UNLOADED
+# UNLOADED-NOT: use_local
+# UNLOADED: validate
+# UNLOADED-NOT: use_local
+# RUN: kraftwerk-server %t/pe/x.exe --tool=debug_info | FileCheck %s --check-prefix=DECLINED
+# DECLINED: debug info: PDB (declined)
+# RUN: kraftwerk-server %t/pe/x.exe --tool=load_debug_info | FileCheck %s --check-prefix=REFUSED
+# REFUSED: the user declined debug info for this project
+# RUN: kraftwerk-server %t/pe/x.exe --tool=load_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=LOAD
+
+# A PDB of another build: refused, loaded with force (and said so).
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -DVARIANT -c %S/../Inputs/debuginfo.c -o %t/other/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/other/x.obj /out:%t/other/x.exe /pdb:%t/other/x.pdb
+# RUN: kraftwerk-server %t/pe/x.exe --tool=load_debug_info --tool-args='{"path":"%/t/other/x.pdb"}' | FileCheck %s --check-prefix=NOFORCE
+# NOFORCE: error: {{.*}}x.pdb does not belong to the binary (GUID differs{{.*}}); load it anyway with force
+# RUN: kraftwerk-server %t/pe/x.exe --tool=load_debug_info --tool-args='{"path":"%/t/other/x.pdb","force":true}' | FileCheck %s --check-prefix=FORCE
+# FORCE: loaded PDB: {{.*}}other{{/|\\}}x.pdb
+# FORCE: warning: loaded with force: the file belongs to another build
+
+# ELF stripped of all symbols: DWARF from the debuglink file loads without
+# asking and names the functions, with the subprograms' extents.
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/debuginfo.c -o %t/elf/x.so
+# RUN: llvm-objcopy --only-keep-debug %t/elf/x.so %t/elf/x.debug
+# RUN: llvm-objcopy --strip-all --add-gnu-debuglink=%t/elf/x.debug %t/elf/x.so %t/elf/x-stripped.so
+# Without it the lifter knows no function in this library at all.
+# RUN: kraftwerk-server %t/elf/x-stripped.so --debug-info=off --tool=list_functions | FileCheck %s --check-prefix=NODWARF
+# NODWARF: (0 functions)
+# RUN: kraftwerk-server %t/elf/x-stripped.so --tool=list_functions | FileCheck %s --check-prefix=DWARFNAMES
+# DWARFNAMES-DAG: init  size=
+# DWARFNAMES-DAG: check  size=
+# DWARFNAMES-DAG: use_global  size=
+# DWARFNAMES-DAG: use_local  size=
+# RUN: kraftwerk-server %t/elf/x-stripped.so --tool=debug_info | FileCheck %s --check-prefix=DWARFSTATUS
+# DWARFSTATUS: debug info: DWARF (loaded)
+# DWARFSTATUS: loaded: DWARF: {{.*}}x.debug: 4 functions, 2 globals
+# RUN: kraftwerk-server %t/elf/x-stripped.so --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=DWARFLIFT
+# DWARFLIFT: use_local(
+# DWARFLIFT: init(

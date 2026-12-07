@@ -34,6 +34,10 @@ export interface DebugInfo {
   name?: string; path?: string; guid?: string; age?: number;
   inBinary?: boolean; buildId?: string; debugLink?: string; uuid?: string;
   identity: string;
+  /** Why the last load failed. */
+  error?: string;
+  /** What is loaded. */
+  loaded?: { source: string; path: string; functions: number; globals: number; warnings: string[] };
 }
 export interface AgentConfig {
   endpoint: string; model: string; temperature: number; maxSteps: number;
@@ -237,6 +241,8 @@ export const api = {
   debugInfo: () => req<DebugInfo>('GET', '/api/debuginfo'),
   checkDebugFile: (path: string) => req<DebugCandidate>('GET', '/api/debuginfo?path=' + encodeURIComponent(path)),
   declineDebugInfo: () => req<DebugInfo>('POST', '/api/debuginfo/decline'),
+  loadDebugInfo: (path?: string, force?: boolean) => req<DebugInfo>('POST', '/api/debuginfo/load', { path, force }),
+  unloadDebugInfo: () => req<DebugInfo>('POST', '/api/debuginfo/unload'),
   setUserTypes: (text: string) =>
     req<{ declared: string[]; errors: { line: number; message: string }[]; library: string }>('POST', '/api/types/user', { text }),
   /** key: func:ADDR | global:ADDR | local:FUNC:OFFSET; an empty decl removes. */

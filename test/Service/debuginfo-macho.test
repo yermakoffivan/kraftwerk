@@ -11,7 +11,7 @@
 # NODSYM: m.dylib.dSYM{{/|\\}}Contents{{/|\\}}Resources{{/|\\}}DWARF{{/|\\}}m.dylib  not found
 # RUN: dsymutil %t/m.dylib -o %t/m.dylib.dSYM
 # RUN: kraftwerk-server %t/m.dylib --tool=debug_info | FileCheck %s --check-prefix=DSYM
-# DSYM: debug info: DWARF (available)
+# DSYM: debug info: DWARF (loaded)
 # DSYM: m.dylib.dSYM{{.*}}m.dylib  matches
 # RUN: clang -target arm64-apple-macos13 -O2 -g -fno-stack-protector -DVARIANT -c %S/../Inputs/debuginfo.c -o %t/m2.o
 # RUN: ld64.lld -arch arm64 -platform_version macos 13.0 13.0 -dylib -o %t/m2.dylib %t/m2.o
@@ -19,3 +19,13 @@
 # RUN: kraftwerk-server %t/m.dylib --debug-file=%t/m2.dSYM/Contents/Resources/DWARF/m2.dylib --tool=debug_info | FileCheck %s --check-prefix=OTHER
 # OTHER: debug info: DWARF (missing)
 # OTHER: m2.dylib  UUID differs: {{[0-9A-F-]+}}
+
+# Phase 2: the dSYM loads without asking and names the functions of a
+# binary stripped of local symbols.
+# RUN: llvm-strip -x %t/m.dylib -o %t/ms.dylib
+# RUN: mkdir -p %t/ms.dylib.dSYM/Contents/Resources/DWARF
+# RUN: cp %t/m.dylib.dSYM/Contents/Resources/DWARF/m.dylib %t/ms.dylib.dSYM/Contents/Resources/DWARF/ms.dylib
+# RUN: kraftwerk-server %t/ms.dylib --tool=list_functions | FileCheck %s --check-prefix=NAMES
+# NAMES-DAG: init  size=4
+# NAMES-DAG: check  size=
+# NAMES-DAG: use_local  size=

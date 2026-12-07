@@ -1,9 +1,9 @@
 # Debug info: PDB and DWARF (plan)
 
-Status: phase 1 done (2026-12-07); phases 2-6 open. Read
+Status: phases 1-2 done (2026-12-07); phases 3-6 open. Read
 `docs/HANDOVER.md`, then `docs/types-design.md` (Phase 7: overlays, applied
 types), then this. What was built differs from the plan below in a few
-places; see "Phase 1 as built".
+places; see "Phase 1 as built" and "Phase 2 as built".
 
 ## Goal
 
@@ -431,6 +431,61 @@ to load it. An explicit request by the user through the agent is fine.
   `debuginfo-macho.test` (dSYM by UUID; needs `dsymutil`, a new lit
   feature). Input: `test/Inputs/debuginfo.c` (`-DVARIANT` makes another
   build).
+
+## Phase 2 as built (2026-12-07)
+
+- `DebugImport` (`DebugInfo.h`; symbols, warnings, `entries` still empty)
+  from `importDebugInfo(loc, path, image, error)`:
+  - `DebugInfo/PdbImport.cpp`: section map from the DBI section headers
+    (segment:offset → image base + RVA); procedures (`S_GPROC32`,
+    `S_LPROC32` and the `_ID` forms) and `S_LDATA32` from the module
+    streams; `S_GDATA32` from the **symbol record stream** (linkers keep
+    global data there, not in the modules); `S_PUB32` publics. A
+    procedure or global takes its public's name when that is a decorated
+    C++ name (`?f@...`); C decorations (`_check`, `_f@8`) are not used.
+    Publics with no procedure or data record are added as they are.
+  - `DebugInfo/DwarfImport.cpp`: subprogram definitions with
+    `low_pc`/`high_pc` (linkage name, else name; `getLinkageName` /
+    `getShortName` follow specification and abstract origin), variables
+    with a single `DW_OP_addr` / `DW_OP_addrx` location (size from the
+    type). The slice of a universal dSYM for the image's architecture.
+    **Relocatable objects are refused** (their DWARF addresses are section
+    offsets; the eBPF objects are ET_REL).
+  - `DebugInfo/Import.cpp`: symbols outside the image are dropped (a
+    warning counts them); one symbol per address, functions first.
+- `Session` (`SessionDebug.cpp`): `loadDebugInfo(path, force, remember)`,
+  `unloadDebugInfo(remember)`, `debugImport`, `debugSymbolAt`,
+  `debugError` (why the last load failed; shown by `debug_info` and the
+  dialog). The debug layer is a separate map, not the `names` table:
+  `nameAt` is user name > debug symbol > image symbol > import, and
+  `addressOf` looks up debug names after user names. `buildFunctions`
+  adds the debug function starts and uses their sizes as extents.
+  Loading or unloading drops stored lifts and summaries and rebuilds the
+  function and xref indexes.
+- On open (`autoLoadDebug`): `--pdb` / `--debug-file` load that file;
+  `off` or a stored "declined" load nothing; a stored "loaded"
+  (`{"state":"loaded","path","force"}`, written by explicit loads) loads
+  again; otherwise a matching DWARF file loads, and a PDB only with
+  `--debug-info=auto`. Unload stores "declined".
+- Agent tools `load_debug_info {path?, force?, user_asked?}` (after
+  "declined" it refuses unless `path` or `user_asked`) and
+  `unload_debug_info`; `debug_info` adds the loaded source, counts and
+  warnings.
+- API: `POST /api/debuginfo/load {path?, force?}` (synchronous for now;
+  a job in phase 5), `POST /api/debuginfo/unload`; `debugInfo.loaded`
+  `{source, path, functions, globals, warnings}` and `debugInfo.error`.
+- Studio: Load, Reload, Unload; Check then "Load this file" or "Load
+  anyway" (force); the status bar shows "PDB: x.pdb"; afterwards the same
+  refresh as `userTypesChanged`.
+- Test: `test/Service/debuginfo-names.test` (PE without symbols named from
+  the PDB with the procedures' code sizes as extents; kept across opens;
+  user names win; unload and "declined"; another build refused, then
+  forced; an ELF stripped of all symbols and exports, which knows no
+  function without DWARF, named from its debuglink file), and the dSYM
+  case in `debuginfo-macho.test`.
+- Not done yet: the Functions pane does not tag where a name came from;
+  data references into a global (`[g_cfg+0xb]`) still show as
+  `loc_ADDR` (only exact starts are named).
 
 ## Open points to settle while implementing
 

@@ -99,6 +99,7 @@ Session::open(const std::string &path) {
   s->openDatabase();
   s->rebuildUserTypes();
   s->locateDebug();
+  s->autoLoadDebug();
   return s;
 }
 
@@ -151,6 +152,11 @@ std::string Session::nameAt(uint64_t addr) const {
     if (it != userNames.end())
       return it->second;
   }
+  if (auto layer = debugLayer()) {
+    auto it = layer->byAddr.find(addr);
+    if (it != layer->byAddr.end())
+      return layer->imp->symbols[it->second].name;
+  }
   auto img = image();
   if (auto s = img->symbolAt(addr))
     return *s;
@@ -183,6 +189,11 @@ std::optional<uint64_t> Session::addressOf(const std::string &s) const {
     for (auto &[addr, name] : userNames)
       if (name == s)
         return addr;
+  }
+  if (auto layer = debugLayer()) {
+    auto it = layer->byName.find(s);
+    if (it != layer->byName.end())
+      return it->second;
   }
   if (auto a2 = image()->symbolAddress(s))
     return *a2;
@@ -780,6 +791,12 @@ void Session::buildFunctions() {
   };
   for (uint64_t a : img->functions())
     addFunc(a);
+  // Function starts from debug info (their extents are exact).
+  auto layer = debugLayer();
+  if (layer)
+    for (const DebugImport::Symbol &sym : layer->imp->symbols)
+      if (sym.isFunction && img->isExecutable(sym.addr))
+        addFunc(sym.addr);
   // User-named addresses and functions the user defined (p) that are not
   // known starts count as functions.
   std::set<uint64_t> extra;
@@ -800,6 +817,13 @@ void Session::buildFunctions() {
     addFunc(c);
   }
   llvm::sort(funcs, [](auto &x, auto &y) { return x.addr < y.addr; });
+  if (layer)
+    for (FunctionInfo &f : funcs)
+      if (auto it = layer->byAddr.find(f.addr); it != layer->byAddr.end()) {
+        const DebugImport::Symbol &sym = layer->imp->symbols[it->second];
+        if (sym.isFunction && sym.size)
+          f.size = sym.size;
+      }
   functionsBuilt = true;
 }
 

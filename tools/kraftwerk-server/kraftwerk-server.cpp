@@ -416,6 +416,18 @@ json::Value debugInfoJson(Session &s) {
       o["uuid"] = loc.uuid;
   }
   o["identity"] = loc.identity();
+  if (std::string e = s.debugError(); !e.empty())
+    o["error"] = e;
+  if (auto imp = s.debugImport()) {
+    json::Array warnings;
+    for (const std::string &w : imp->warnings)
+      warnings.push_back(w);
+    o["loaded"] = json::Object{{"source", imp->source},
+                               {"path", imp->path},
+                               {"functions", int64_t(imp->functions())},
+                               {"globals", int64_t(imp->globals())},
+                               {"warnings", std::move(warnings)}};
+  }
   return o;
 }
 
@@ -3356,9 +3368,35 @@ void addRoutes(httplib::Server &svr) {
     s->declineDebugInfo();
     sendJson(res, debugInfoJson(*s));
   });
-  // POST /api/debuginfo/load {path?, force?}: not implemented yet (phase 2).
-  svr.Post("/api/debuginfo/load", [](const httplib::Request &, httplib::Response &res) {
-    sendError(res, "loading debug info is not implemented yet", 501);
+  // POST /api/debuginfo/load {path?, force?} -> debugInfo, or an error
+  // (a file of another build without force).
+  svr.Post("/api/debuginfo/load", [](const httplib::Request &req, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    auto body = json::parse(req.body.empty() ? std::string("{}") : req.body);
+    const json::Object *o = body ? body->getAsObject() : nullptr;
+    if (!body)
+      llvm::consumeError(body.takeError());
+    if (!s || !o) {
+      sendError(res, !s ? "no binary open" : "bad request", 400);
+      return;
+    }
+    std::string err = s->loadDebugInfo(o->getString("path").value_or("").str(),
+                                       o->getBoolean("force").value_or(false));
+    if (!err.empty()) {
+      sendError(res, err, 400);
+      return;
+    }
+    sendJson(res, debugInfoJson(*s));
+  });
+  // POST /api/debuginfo/unload -> debugInfo ("not now" is kept).
+  svr.Post("/api/debuginfo/unload", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    if (!s) {
+      sendError(res, "no binary open", 400);
+      return;
+    }
+    s->unloadDebugInfo();
+    sendJson(res, debugInfoJson(*s));
   });
   // The project's user types (Session.h): its C declarations and the
   // applied types.

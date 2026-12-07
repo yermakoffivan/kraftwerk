@@ -60,6 +60,9 @@ add_mlir_library(KraftwerkService
   SessionTypes.cpp
   SessionDebug.cpp
   DebugInfo/Locate.cpp
+  DebugInfo/Import.cpp
+  DebugInfo/PdbImport.cpp
+  DebugInfo/DwarfImport.cpp
   TypeLibrary.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c
   Session.cpp

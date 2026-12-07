@@ -223,10 +223,38 @@ public:
   void declineDebugInfo();
   /// Looks again, with `file` as the only candidate when not empty.
   DebugLocation relocateDebugInfo(const std::string &file = "");
+  /// Loads debug info from `path` (empty: the file the locator found); a
+  /// file that does not belong to the binary is refused unless `force`.
+  /// Its names and function starts are used from now on (user names still
+  /// win); stored lifts and summaries are dropped. `remember` keeps the
+  /// decision in the project (reopening loads it again). Returns the error,
+  /// empty on success.
+  std::string loadDebugInfo(const std::string &path = "", bool force = false,
+                            bool remember = true);
+  /// Drops the debug info; `remember` keeps "not now" in the project.
+  void unloadDebugInfo(bool remember = true);
+  /// Why the last load failed (empty: it did not), e.g. the automatic one
+  /// on open.
+  std::string debugError() const;
+  /// What is loaded (null: nothing).
+  std::shared_ptr<const DebugImport> debugImport() const;
+  /// The debug symbol starting at `addr`.
+  std::optional<DebugImport::Symbol> debugSymbolAt(uint64_t addr) const;
 
 private:
   void locateDebug();
+  /// On open: what the options and the project's decision say to load.
+  void autoLoadDebug();
+  std::string loadDebugInfoImpl(const std::string &path, bool force, bool remember);
+  struct DebugLayer {
+    std::shared_ptr<const DebugImport> imp;
+    std::map<uint64_t, size_t> byAddr;
+    std::map<std::string, uint64_t> byName;
+  };
+  std::shared_ptr<const DebugLayer> debugLayer() const;
   DebugLocation debugLoc;
+  std::shared_ptr<const DebugLayer> debugLay;
+  std::string debugErr;
   mutable std::mutex debugMu;
 
 public:

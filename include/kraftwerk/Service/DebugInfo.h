@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+namespace kraftwerk {
+class BinaryImage;
+}
+
 namespace kraftwerk::service {
 
 /// Where to look besides the binary's own directory.
@@ -85,6 +89,42 @@ DebugCandidate checkDebugFile(const DebugLocation &loc, llvm::StringRef binaryPa
 /// The symsrv directory key of a PDB: GUID without braces and dashes,
 /// then the age in hex ("5A085BE78395EC6F4C4C44205044422E1").
 std::string pdbStoreKey(const DebugLocation &loc);
+
+/// What was taken from a debug file, independent of PDB or DWARF (and
+/// cacheable). Addresses are the image's.
+struct DebugImport {
+  std::string source;   // "PDB: /path/x.pdb", "DWARF: /path/x.debug"
+  std::string identity; // DebugLocation::identity()
+  std::string kind;     // "pdb" or "dwarf"
+  std::string path;     // the file read
+  /// Type library lines (types, applied entries); phase 3.
+  std::string entries;
+  struct Symbol {
+    uint64_t addr = 0, size = 0;
+    std::string name;    // linkage / decorated name when there is one
+    bool isFunction = false;
+  };
+  /// Functions and globals, sorted by address, one per address.
+  std::vector<Symbol> symbols;
+  std::vector<std::string> warnings;
+  unsigned functions() const;
+  unsigned globals() const;
+};
+
+/// Reads `path` (a PDB or a file with DWARF) for `image`. Nullopt with
+/// `error` set if it cannot be read.
+std::optional<DebugImport> importDebugInfo(const DebugLocation &loc, llvm::StringRef path,
+                                           const BinaryImage &image, std::string &error);
+
+namespace dbg {
+std::optional<DebugImport> importPdb(llvm::StringRef path, const BinaryImage &image,
+                                     std::string &error);
+std::optional<DebugImport> importDwarf(llvm::StringRef path, const BinaryImage &image,
+                                       std::string &error);
+/// Sorts by address and keeps one symbol per address (functions first,
+/// then the first name seen).
+void finishSymbols(DebugImport &imp);
+} // namespace dbg
 
 } // namespace kraftwerk::service
 

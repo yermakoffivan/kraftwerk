@@ -657,7 +657,52 @@ std::vector<Tool> makeTools() {
                  for (const DebugCandidate &c : loc.candidates)
                    os << "    " << c.path << "  " << (c.matches ? "matches" : c.note) << "\n";
                  os << "  found: " << (loc.found ? *loc.found : std::string("nothing")) << "\n";
+                 if (std::string e = ctx.session.debugError(); !e.empty())
+                   os << "  load failed: " << e << "\n";
+                 if (auto imp = ctx.session.debugImport()) {
+                   os << "  loaded: " << imp->source << ": " << imp->functions() << " functions, "
+                      << imp->globals() << " globals\n";
+                   for (const std::string &w : imp->warnings)
+                     os << "  warning: " << w << "\n";
+                 }
                  return out;
+               }});
+
+  t.push_back({"load_debug_info",
+               "Load the binary's debug info (the file debug_info found, or "
+               "'path'): function names, starts and extents, globals. A file "
+               "of another build is refused unless 'force'. If the user "
+               "declined debug info for this project, load only when the user "
+               "asks for it now ('user_asked').",
+               schema({{"path", prop("string", "a PDB or DWARF file (default: the one found)")},
+                       {"force", prop("boolean", "load a file that does not match the binary")},
+                       {"user_asked", prop("boolean", "the user asked for it in this conversation")}}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 std::string path = argStr(a, "path");
+                 if (ctx.session.debugState() == "declined" && path.empty() &&
+                     !a.getBoolean("user_asked").value_or(false))
+                   return std::string("the user declined debug info for this project; it can be "
+                                      "loaded from Studio (Debug info…) or when the user asks for it\n");
+                 std::string err = ctx.session.loadDebugInfo(path, a.getBoolean("force").value_or(false));
+                 if (!err.empty())
+                   return "error: " + err + "\n";
+                 auto imp = ctx.session.debugImport();
+                 std::string out = "loaded " + imp->source + ": " + std::to_string(imp->functions()) +
+                                   " functions, " + std::to_string(imp->globals()) + " globals\n";
+                 for (const std::string &w : imp->warnings)
+                   out += "warning: " + w + "\n";
+                 return out;
+               }});
+
+  t.push_back({"unload_debug_info",
+               "Unload the debug info (names and function starts from it go "
+               "away; the project remembers not to load it again).",
+               schema({}),
+               [](ToolContext &ctx, const json::Object &) {
+                 if (!ctx.session.debugImport())
+                   return std::string("no debug info loaded\n");
+                 ctx.session.unloadDebugInfo();
+                 return std::string("unloaded\n");
                }});
 
   t.push_back({"define_types",

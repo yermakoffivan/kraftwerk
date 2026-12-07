@@ -60,7 +60,7 @@
 # ELF: DWARF in the file.
 # RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--build-id=0x0123456789abcdef0123456789abcdef01234567 %S/../Inputs/debuginfo.c -o %t/elf/x.so
 # RUN: kraftwerk-server %t/elf/x.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=INFILE
-# INFILE: debug info: DWARF (available)
+# INFILE: debug info: DWARF (loaded)
 # INFILE-NEXT: build id: 0123456789abcdef0123456789abcdef01234567
 # INFILE-NEXT: in the binary: yes
 # INFILE: found: {{.*}}x.so
@@ -70,14 +70,14 @@
 # RUN: llvm-objcopy --only-keep-debug %t/elf/x.so %t/elf/x.debug
 # RUN: llvm-objcopy --strip-debug --add-gnu-debuglink=%t/elf/x.debug %t/elf/x.so %t/elf/x-stripped.so
 # RUN: kraftwerk-server %t/elf/x-stripped.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=LINK
-# LINK: debug info: DWARF (available)
+# LINK: debug info: DWARF (loaded)
 # LINK: debuglink: x.debug (CRC 0x{{[0-9a-f]+}})
 # LINK: in the binary: no
 # LINK: elf{{/|\\}}x.debug  matches
 # RUN: mkdir -p %t/dd/.build-id/01
 # RUN: mv %t/elf/x.debug %t/dd/.build-id/01/23456789abcdef0123456789abcdef01234567.debug
 # RUN: kraftwerk-server %t/elf/x-stripped.so --tool=debug_info --no-system-debug-paths --debug-dir=%t/dd | FileCheck %s --check-prefix=BUILDID
-# BUILDID: debug info: DWARF (available)
+# BUILDID: debug info: DWARF (loaded)
 # BUILDID: found: {{.*}}.build-id{{/|\\}}01{{/|\\}}23456789abcdef0123456789abcdef01234567.debug
 # RUN: kraftwerk-server %t/elf/x-stripped.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=NOFILE
 # NOFILE: debug info: DWARF (missing)
@@ -89,7 +89,7 @@
 # RUN: llvm-objcopy --only-keep-debug %t/elf/n.so %t/elf/n.debug
 # RUN: llvm-objcopy --strip-debug --add-gnu-debuglink=%t/elf/n.debug %t/elf/n.so %t/elf/n-stripped.so
 # RUN: kraftwerk-server %t/elf/n-stripped.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=CRC
-# CRC: debug info: DWARF (available)
+# CRC: debug info: DWARF (loaded)
 # CRC: n.debug  matches
 # RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--build-id=none -DVARIANT %S/../Inputs/debuginfo.c -o %t/other/n.so
 # RUN: llvm-objcopy --only-keep-debug %t/other/n.so %t/elf/n.debug
