@@ -379,6 +379,14 @@ export async function openFunction(addr: bigint) {
   liftCurrent();
 }
 
+/** Go to (g): moves the cursor and, inside a function, shows that
+ *  function's lift like the function list does (data only moves). */
+export async function goTo(addr: bigint) {
+  await navigate(addr);
+  if (state.cursor !== addr || !state.func) return;
+  await openFunction(addr);
+}
+
 export function setCursorLen(n: number) { if (n !== state.cursorLen) setState({ cursorLen: n }); }
 
 export function goBack() {

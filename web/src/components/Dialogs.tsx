@@ -3,7 +3,7 @@ import { api, big, hex, type RecentFile } from '../api';
 import { SetTypeDialog, UserTypesDialog } from './TypeDialogs';
 import { DebugInfoDialog } from './DebugInfoDialog';
 import {
-  clearLiftCache, comment, getState, loadSession, navigate, refreshFunctions, rename,
+  clearLiftCache, comment, getState, loadSession, goTo, refreshFunctions, rename,
   setState, setStatus, useStore, displayName, pollNaming, renameVariable, shownName } from '../store';
 
 export function Modal({ title, children, onClose }: { title: string; children: React.ReactNode; onClose: () => void }) {
@@ -76,9 +76,9 @@ function GotoDialog() {
     ? functions.filter((f) => f.name.toLowerCase().includes(q.toLowerCase())).slice(0, 12) : [];
   const go = () => {
     const t = q.trim();
-    if (/^(0x)?[0-9a-f]+$/i.test(t)) { navigate(big(t)); close(); return; }
+    if (/^(0x)?[0-9a-f]+$/i.test(t)) { goTo(big(t)); close(); return; }
     const f = functions.find((x) => x.name === t) ?? matches[0];
-    if (f) { navigate(big(f.addr)); close(); } else setErr('not found');
+    if (f) { goTo(big(f.addr)); close(); } else setErr('not found');
   };
   return (
     <Modal title="Go to address or name" onClose={close}>
@@ -86,7 +86,7 @@ function GotoDialog() {
              onKeyDown={(e) => { if (e.key === 'Enter') go(); }} placeholder="0x180001000 or name" />
       {matches.map((f) => (
         <div key={f.addr} className="addr-link" style={{ fontFamily: 'var(--font-mono)' }}
-             onClick={() => { navigate(big(f.addr)); close(); }}>{f.addr} {f.name}</div>
+             onClick={() => { goTo(big(f.addr)); close(); }}>{f.addr} {f.name}</div>
       ))}
       {err && <div className="warn">{err}</div>}
       <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" onClick={go}>Go</button></div>
