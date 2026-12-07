@@ -67,13 +67,19 @@ struct RecordField {
   std::string name;
   CType type;
   int64_t bitOffset = -1;
+  /// An array field: its element size and count (0 if not an array).
+  unsigned elemSize = 0, count = 0;
 };
 
 struct RecordType {
   std::string name;
   bool isUnion = false;
   unsigned size = 0, align = 0;
-  std::vector<RecordField> fields;
+  std::vector<RecordField> fields; // nested records flattened ("Misc.VirtualSize")
+  /// The access path of the byte at `offset` where a field or array element
+  /// starts ("OptionalHeader.Magic", "szName[3]"; the last of union members
+  /// at the same offset); empty if none.
+  std::string fieldAt(int64_t offset) const;
   /// Multi-line C definition with offsets as comments.
   std::string text() const;
 };

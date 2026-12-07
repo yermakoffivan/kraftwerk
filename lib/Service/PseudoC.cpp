@@ -801,7 +801,127 @@ class Printer {
     return {"UNSUPPORTED(\"" + IRText(v) + "\")", kPrimary};
   }
   Expr Address(const llvm::Value *ptr) { return Value(ptr); }
+  // Kraftwerk: an element of an array field through a record pointer
+  // parameter at a variable index: inttoptr(add(add(ptrtoint p, C), idx *
+  // size)) -> p->arr[idx] (C at the array or one of its elements, size the
+  // access's). `parts` gets the address computation (folded away when
+  // nothing else uses it).
+  std::optional<std::string> ArrayElement(llvm::Type *t, const llvm::Value *ptr,
+                                          std::vector<const llvm::Instruction *> *parts = nullptr) {
+    if (!types)
+      return std::nullopt;
+    auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(ptr);
+    auto *sum = ip ? llvm::dyn_cast<llvm::BinaryOperator>(ip->getOperand(0)) : nullptr;
+    if (!sum || sum->getOpcode() != llvm::Instruction::Add)
+      return std::nullopt;
+    uint64_t es = DL.getTypeStoreSize(t).getFixedValue();
+    for (int swap = 0; swap < 2; ++swap) {
+      const llvm::Value *b = sum->getOperand(swap), *x = sum->getOperand(1 - swap);
+      // The base: ptrtoint p (+ C).
+      int64_t c = 0;
+      const llvm::Instruction *bi = nullptr;
+      if (auto *ba = llvm::dyn_cast<llvm::BinaryOperator>(b); ba && ba->getOpcode() == llvm::Instruction::Add)
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ba->getOperand(1))) {
+          c = k->getSExtValue();
+          bi = ba;
+          b = ba->getOperand(0);
+        }
+      auto *pt = llvm::dyn_cast<llvm::PtrToIntInst>(b);
+      auto *a = pt ? llvm::dyn_cast<llvm::Argument>(pt->getOperand(0)) : nullptr;
+      if (!a || a->getArgNo() >= param_types.size())
+        continue;
+      const kraftwerk::service::RecordType *rec = types->recordForType(param_types[a->getArgNo()], true);
+      if (!rec)
+        continue;
+      // The index: idx << k, idx * size, (idx << k) & mask, or idx (size 1).
+      std::string idx;
+      auto *xo = llvm::dyn_cast<llvm::BinaryOperator>(x);
+      auto shiftOf = [&](const llvm::BinaryOperator *o) -> const llvm::Value * {
+        if (!o)
+          return nullptr;
+        auto *k = llvm::dyn_cast<llvm::ConstantInt>(o->getOperand(1));
+        if (!k)
+          return nullptr;
+        if (o->getOpcode() == llvm::Instruction::Shl && (uint64_t(1) << k->getZExtValue()) == es)
+          return o->getOperand(0);
+        if (o->getOpcode() == llvm::Instruction::Mul && k->getZExtValue() == es)
+          return o->getOperand(0);
+        return nullptr;
+      };
+      if (const llvm::Value *v = shiftOf(xo)) {
+        idx = Value(v).s;
+      } else if (xo && xo->getOpcode() == llvm::Instruction::And && llvm::isa<llvm::ConstantInt>(xo->getOperand(1))) {
+        uint64_t mask = llvm::cast<llvm::ConstantInt>(xo->getOperand(1))->getZExtValue();
+        const llvm::Value *v = shiftOf(llvm::dyn_cast<llvm::BinaryOperator>(xo->getOperand(0)));
+        if (!v || mask % es)
+          continue;
+        idx = Paren(Value(v), kBitAnd) + " & " + Hex(mask / es);
+      } else if (es == 1) {
+        idx = Value(x).s;
+      } else {
+        continue;
+      }
+      for (const kraftwerk::service::RecordField &f : rec->fields) {
+        if (!f.count || f.elemSize != es || f.bitOffset < 0 || f.bitOffset % 8)
+          continue;
+        int64_t rel = c - f.bitOffset / 8;
+        if (rel < 0 || rel >= int64_t(es) * f.count || rel % int64_t(es))
+          continue;
+        if (rel)
+          idx = idx + " + " + std::to_string(rel / es);
+        if (parts) {
+          parts->push_back(ip);
+          parts->push_back(sum);
+          if (bi)
+            parts->push_back(bi);
+        }
+        return names[a] + "->" + f.name + "[" + idx + "]";
+      }
+    }
+    return std::nullopt;
+  }
+  // Kraftwerk: the address computations of array elements nothing else
+  // uses, folded (they print as p->arr[i] at their loads and stores).
+  void FoldArrayAddresses() {
+    std::set<const llvm::Instruction *> parts, accesses;
+    for (auto &bb : F)
+      for (auto &i : bb) {
+        const llvm::Value *ptr = nullptr;
+        llvm::Type *t = nullptr;
+        if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&i))
+          ptr = ld->getPointerOperand(), t = ld->getType();
+        else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i))
+          ptr = st->getPointerOperand(), t = st->getValueOperand()->getType();
+        std::vector<const llvm::Instruction *> ps;
+        if (ptr && ArrayElement(t, ptr, &ps)) {
+          parts.insert(ps.begin(), ps.end());
+          accesses.insert(&i);
+        }
+      }
+    // Innermost first: an address part is folded when every user is an
+    // access through it or a folded part.
+    for (bool more = true; more;) {
+      more = false;
+      for (const llvm::Instruction *p : parts) {
+        if (folded.count(p))
+          continue;
+        bool only = true;
+        for (const llvm::User *u : p->users()) {
+          auto *ui = llvm::dyn_cast<llvm::Instruction>(u);
+          bool asPointer = ui && accesses.count(ui) &&
+                           (llvm::isa<llvm::LoadInst>(ui) || llvm::cast<llvm::StoreInst>(ui)->getValueOperand() != p);
+          only &= asPointer || (ui && folded.count(ui) && parts.count(ui));
+        }
+        if (only) {
+          folded.insert(p);
+          more = true;
+        }
+      }
+    }
+  }
   Expr Deref(llvm::Type *t, const llvm::Value *ptr) {
+    if (auto e = ArrayElement(t, ptr))
+      return {*e, kPrimary};
     // Kraftwerk: a named struct field is an lvalue of its own.
     if (auto f = StructName(ptr); f && IsField(*f))
       return {*f, kPrimary};
@@ -875,14 +995,20 @@ class Printer {
   }
   // Kraftwerk: a constant stored to a struct field (kraftwerk.field
   // metadata: record, field) whose record gives the field a constant set.
-  std::optional<std::string> FieldConstant(const llvm::Value *ptr, const llvm::Value *val) const {
+  std::optional<std::string> FieldConstant(const llvm::StoreInst *store, const llvm::Value *ptr,
+                                          const llvm::Value *val) const {
     const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
     auto *k = llvm::dyn_cast<llvm::ConstantInt>(val);
     auto *i = llvm::dyn_cast<llvm::Instruction>(ptr);
-    const llvm::MDNode *md = i ? i->getMetadata("kraftwerk.field") : nullptr;
+    const llvm::MDNode *md = store->getMetadata("kraftwerk.field");
+    if (!md)
+      md = i ? i->getMetadata("kraftwerk.field") : nullptr;
     if (!lib || !k || !md || md->getNumOperands() != 2 || k->getBitWidth() > 64)
       return std::nullopt;
     auto *field = llvm::dyn_cast<llvm::MDString>(md->getOperand(1));
+    // A store of the field's size only (one at offset 0 may be wider).
+    if (const llvm::json::Value *t = FieldType(md); !t || lib->layout(*t).size * 8 != k->getBitWidth())
+      return std::nullopt;
     const llvm::json::Object *body = RecordBody(md);
     const llvm::json::Object *consts = body ? body->getObject("consts") : nullptr;
     if (auto set = consts && field ? consts->getString(field->getString()) : std::nullopt) {
@@ -920,12 +1046,20 @@ class Printer {
     llvm::StringRef rest = field->getString();
     while (body) {
       auto [head, tail] = rest.split('.');
+      // "szName[3]": the element of an array field.
+      bool element = head.ends_with("]") && head.contains('[');
+      if (element)
+        head = head.split('[').first;
       const llvm::json::Array *fs = body->getArray("fields");
       const llvm::json::Value *t = nullptr;
       for (size_t k = 0; fs && k < fs->size() && !t; ++k)
         if (const llvm::json::Array *f = (*fs)[k].getAsArray(); f && f->size() >= 3)
           if (auto n = (*f)[0].getAsString(); n && *n == head)
             t = &(*f)[1];
+      if (t && element) {
+        const llvm::json::Object *a = t->getAsObject();
+        t = a ? a->get("array") : nullptr;
+      }
       if (!t)
         return nullptr;
       if (tail.empty())
@@ -1593,9 +1727,13 @@ void Printer::InferTypes() {
     const llvm::json::Value *defType = nullptr, *useType = nullptr;
   };
   std::map<const llvm::Value *, Evidence> ev;
-  auto fieldOf = [&](const llvm::Value *ptr) -> std::pair<const llvm::json::Value *, std::string> {
+  // (The access itself carries it for the first field, at offset 0.)
+  auto fieldOf = [&](const llvm::Instruction *access,
+                     const llvm::Value *ptr) -> std::pair<const llvm::json::Value *, std::string> {
     auto *pi = llvm::dyn_cast<llvm::Instruction>(ptr);
-    const llvm::MDNode *md = pi ? pi->getMetadata("kraftwerk.field") : nullptr;
+    const llvm::MDNode *md = access->getMetadata("kraftwerk.field");
+    if (!md)
+      md = pi ? pi->getMetadata("kraftwerk.field") : nullptr;
     const llvm::json::Value *t = md ? FieldType(md) : nullptr;
     if (!t)
       return {nullptr, ""};
@@ -1607,7 +1745,7 @@ void Printer::InferTypes() {
       // A field's value: loaded (defined with the field's type, named after
       // it) or stored (a use of the type).
       if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&i)) {
-        if (auto [t, n] = fieldOf(ld->getPointerOperand()); t) {
+        if (auto [t, n] = fieldOf(ld, ld->getPointerOperand()); t) {
           ev[ld].def = lib->spell(*t);
           ev[ld].defType = t;
           ev[ld].names.insert(n);
@@ -1616,7 +1754,7 @@ void Printer::InferTypes() {
       }
       if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i)) {
         const llvm::Value *v = root(st->getValueOperand());
-        if (auto [t, n] = fieldOf(st->getPointerOperand()); t && llvm::isa<llvm::Instruction>(v)) {
+        if (auto [t, n] = fieldOf(st, st->getPointerOperand()); t && llvm::isa<llvm::Instruction>(v)) {
           ev[v].use.insert(lib->spell(*t));
           ev[v].useType = t;
           ev[v].names.insert(n);
@@ -2692,6 +2830,7 @@ std::string Printer::Print() {
   }
   InferTypes();
   Coalesce();
+  FoldArrayAddresses();
   // every printed value's name, up front: an edge may assign a phi of a later
   // block. In a function with several blocks they are declared at the top
   // (C99 has no declaration right after a label).
@@ -2965,7 +3104,7 @@ std::string Printer::Print() {
         Expr v = Value(s->getValueOperand());
         // A field with a constant set: the value by name (dwFlags =
         // STARTF_USESHOWWINDOW).
-        if (auto named = FieldConstant(s->getPointerOperand(), s->getValueOperand()))
+        if (auto named = FieldConstant(s, s->getPointerOperand(), s->getValueOperand()))
           v = {*named, kPrimary};
         stmt(Deref(s->getValueOperand()->getType(), s->getPointerOperand()).s + " = " + v.s + ";");
         continue;

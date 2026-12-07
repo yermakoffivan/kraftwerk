@@ -59,8 +59,26 @@ MS int either(const unsigned short *a, int which) {
 // Named after an API with a struct pointer parameter: fields read twice are
 // variables of the field's type, named after the field.
 MS int SystemTimeToFileTime(const unsigned short *st, unsigned *ft) {
-  unsigned short month = st[1], day = st[3];
+  unsigned short year = st[0], month = st[1], day = st[3];
   ft[0] = month * 31u + day;
-  ft[1] = (month > 6) ^ (day > 15);
-  return month != day;
+  ft[1] = (month > 6) ^ (day > 15) ^ (year > 2000);
+  return month != day && year != 1601;
+}
+
+// Nested records and arrays: info->dwCursorPosition.Y, info->ColorTable[3],
+// and at a variable index.
+struct coord { short x, y; };
+struct buffer_info {
+  unsigned size;
+  struct coord buffer, cursor;
+  unsigned short attrs;
+  short window[4];
+  struct coord max;
+  unsigned short popup;
+  int fullscreen;
+  unsigned colors[16];
+};
+MS int SetConsoleScreenBufferInfoEx(void *h, struct buffer_info *info) {
+  info->colors[3] = 0xff00ff;
+  return info->cursor.y + (int)info->colors[5] + (int)info->colors[(unsigned long long)h & 15];
 }

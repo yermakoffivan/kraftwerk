@@ -1887,6 +1887,19 @@ static void markField(llvm::Instruction *i, llvm::StringRef record, llvm::String
                                                              llvm::MDString::get(ctx, field)}));
 }
 
+/// The loads and stores through `p` itself, the object's address: accesses
+/// of its first field (offset 0), marked as such.
+static void markFirstFieldAccesses(llvm::Value *p, const RecordType &rec) {
+  std::string first = rec.fieldAt(0);
+  if (first.empty())
+    return;
+  for (llvm::User *u : p->users())
+    if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(u); ld && ld->getPointerOperand() == p)
+      markField(ld, rec.name, first);
+    else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u); st && st->getPointerOperand() == p)
+      markField(st, rec.name, first);
+}
+
 /// An import call with its header prototype: the parameters in declaration
 /// order from the registers or stack slots the convention assigns, as the
 /// declared types (pointers, narrow integers, float/double from the low
@@ -2292,10 +2305,7 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
               m, llvm::ArrayType::get(llvm::Type::getInt8Ty(m.getContext()), rec->size),
               false, llvm::GlobalValue::ExternalLinkage, nullptr, gname);
         {
-          std::string first;
-          for (const RecordField &fd : rec->fields)
-            if (fd.bitOffset == 0 && !fd.name.empty())
-              first = fd.name;
+          std::string first = rec->fieldAt(0);
           gv->setMetadata("kraftwerk.struct",
                           llvm::MDNode::get(m.getContext(),
                                             {llvm::MDString::get(m.getContext(), first)}));
@@ -2314,10 +2324,7 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
           int64_t rel = int64_t(*addr - g.addr);
           llvm::Value *r = g.gv;
           if (rel) {
-            std::string field;
-            for (const RecordField &fd : g.rec->fields)
-              if (fd.bitOffset == rel * 8 && !fd.name.empty())
-                field = fd.name;
+            std::string field = g.rec->fieldAt(rel);
             // An instruction, not a folded constant: it carries the name.
             llvm::Type *i8 = llvm::Type::getInt8Ty(m.getContext());
             auto *gep = llvm::GetElementPtrInst::Create(
@@ -2330,6 +2337,11 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
               markField(gep, g.rec->name, field);
             }
             r = gep;
+          } else if ((llvm::isa<llvm::LoadInst>(i) && u.getOperandNo() == 0) ||
+                     (llvm::isa<llvm::StoreInst>(i) && u.getOperandNo() == 1)) {
+            std::string first = g.rec->fieldAt(0);
+            if (!first.empty())
+              markField(&i, g.rec->name, first);
           }
           u.set(r);
           ++named;
@@ -2349,12 +2361,7 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
             so->second >= o.off + int64_t(o.rec->size))
           continue;
         int64_t rel = (so->second - o.off) * 8;
-        std::string field;
-        for (const RecordField &fd : o.rec->fields)
-          if (fd.bitOffset == rel && !fd.name.empty()) {
-            field = fd.name;
-            break;
-          }
+        std::string field = rel % 8 ? "" : o.rec->fieldAt(rel / 8);
         // Offset 0 is also the object itself (what the call receives).
         if (rel == 0)
           i.setName(o.var);
@@ -2365,13 +2372,11 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
         // For the pseudo C: printed as the object / field by name (an object
         // carries the name of its first field, at offset 0).
         if (rel == 0) {
-          std::string first;
-          for (const RecordField &fd : o.rec->fields)
-            if (fd.bitOffset == 0 && !fd.name.empty())
-              first = fd.name;
+          std::string first = o.rec->fieldAt(0);
           i.setMetadata("kraftwerk.struct",
                         llvm::MDNode::get(m.getContext(),
                                           {llvm::MDString::get(m.getContext(), first)}));
+          markFirstFieldAccesses(&i, *o.rec);
         } else if (!field.empty()) {
           i.setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
           markField(&i, o.rec->name, field);
@@ -2541,10 +2546,7 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
     auto fieldOf = [&](int64_t off) -> std::string {
       if (!rec || off < 0 || off >= int64_t(rec->size))
         return "";
-      for (const RecordField &fd : rec->fields)
-        if (fd.bitOffset == off * 8 && !fd.name.empty())
-          return fd.name;
-      return "";
+      return rec->fieldAt(off);
     };
     auto fieldName = [&](int64_t off) -> std::string {
       std::string f = fieldOf(off);
@@ -2588,6 +2590,9 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
         ++n;
       }
     }
+    // Loads and stores through the parameter itself: its first field.
+    if (rec)
+      markFirstFieldAccesses(&a, *rec);
   }
   // Integer arithmetic left without users.
   for (llvm::BasicBlock &bb : *f)
@@ -3931,9 +3936,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
             if (pt.pointer)
               if (const RecordType *r =
                       PrototypeDB::forImage(image).recordForType(pt.spelling, true))
-                for (const RecordField &fd : r->fields)
-                  if (fd.bitOffset == 0 && !fd.name.empty())
-                    first = fd.name;
+                first = r->fieldAt(0);
             firsts.push_back(first);
           }
         PseudoC pc = printPseudoC(*cf, base, ptypes,

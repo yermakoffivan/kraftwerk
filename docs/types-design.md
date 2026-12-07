@@ -248,8 +248,19 @@ no prototype matches. A value loaded from a named struct field
 (`kraftwerk.field`, through inline records such as `Misc.VirtualSize`) is
 defined with the field's type and named after it (`WORD wMonth =
 lpSystemTime->wMonth;`); a value stored to one counts as a use of the
-field's type. Still open: the field at offset 0 (printed through the
-object's name, no `kraftwerk.field`), types of non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
+field's type. The field at offset 0 too: its loads and stores carry
+`kraftwerk.field` themselves (the address is the object's).
+
+Nested records and arrays: `RecordType::fields` flattens named records by
+value like inline ones (`dwCursorPosition.Y`, `st_atim.tv_sec`), array
+fields carry element size and count, and `RecordType::fieldAt(offset)`
+gives the access path (`ColorTable[3]`; the last union member at an
+offset) for every naming site. A load or store at `ptrtoint p + C + idx *
+size` through a record pointer parameter prints as `p->arr[idx]` (index
+forms `idx << k`, `idx * size`, `(idx << k) & mask`); address computations
+used only by such accesses are folded away. Still open: fields inside
+array elements of record type (`DataDirectory[1].Size`), variable indexes
+through stack and global objects, types of non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
 the self-contained option.
 
 ## Phase 7 (later): editing

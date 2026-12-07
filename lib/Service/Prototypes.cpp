@@ -68,7 +68,27 @@ void addFields(const TypeLibrary &lib, const json::Object &rec, const std::strin
       addFields(lib, *inner, name.empty() ? prefix : prefix + name + ".", bits, out);
       continue;
     }
-    out.push_back({prefix + name, ctypeOf(lib, t, false), bits});
+    // A named record by value: its fields under this one's name.
+    if (!name.empty() && t.getAsString()) {
+      const json::Value *r = lib.resolve(t);
+      const json::Object *ro = r ? r->getAsObject() : nullptr;
+      const json::Object *body = !ro                     ? nullptr
+                                 : ro->getObject("struct") ? ro->getObject("struct")
+                                                           : ro->getObject("union");
+      if (body && body->getArray("fields") && !body->getArray("fields")->empty()) {
+        addFields(lib, *body, prefix + name + ".", bits, out);
+        continue;
+      }
+    }
+    RecordField fd{prefix + name, ctypeOf(lib, t, false), bits};
+    // An array: element size and count, for "name[3]".
+    if (const json::Object *a = o; a && a->get("array"))
+      if (auto n = a->getInteger("n"); n && *n > 0) {
+        uint64_t es = lib.layout(*a->get("array")).size;
+        if (es)
+          fd.elemSize = unsigned(es), fd.count = unsigned(*n);
+      }
+    out.push_back(fd);
   }
 }
 
@@ -100,6 +120,23 @@ std::string Prototype::text() const {
   else if (params.size() == first && !hasThis && !hiddenReturn)
     s += "void";
   return s + ")";
+}
+
+std::string RecordType::fieldAt(int64_t offset) const {
+  std::string exact;
+  for (const RecordField &f : fields)
+    if (f.bitOffset == offset * 8 && !f.name.empty())
+      exact = f.name;
+  if (!exact.empty() || offset < 0)
+    return exact;
+  for (const RecordField &f : fields) {
+    if (!f.count || f.bitOffset < 0 || f.bitOffset % 8 || f.name.empty())
+      continue;
+    int64_t rel = offset - f.bitOffset / 8;
+    if (rel > 0 && rel < int64_t(f.elemSize) * f.count && rel % f.elemSize == 0)
+      return f.name + "[" + std::to_string(rel / f.elemSize) + "]";
+  }
+  return "";
 }
 
 std::string RecordType::text() const {
