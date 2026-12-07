@@ -27,8 +27,17 @@ enum class ValType : uint8_t {
   F32 = 0x7D,
   F64 = 0x7C,
   V128 = 0x7B,
+  NoExn = 0x74,
+  NoFunc = 0x73,
+  NoExtern = 0x72,
   FuncRef = 0x70,
   ExternRef = 0x6F,
+  AnyRef = 0x6E,
+  EqRef = 0x6D,
+  I31Ref = 0x6C,
+  StructRef = 0x6B,
+  ArrayRef = 0x6A,
+  ExnRef = 0x69,
   Empty = 0x40, // void block type
 };
 
@@ -44,10 +53,28 @@ inline const char *valTypeName(ValType t) {
     return "f64";
   case ValType::V128:
     return "v128";
+  case ValType::NoExn:
+    return "noexn";
+  case ValType::NoFunc:
+    return "nofunc";
+  case ValType::NoExtern:
+    return "noextern";
   case ValType::FuncRef:
     return "funcref";
   case ValType::ExternRef:
     return "externref";
+  case ValType::AnyRef:
+    return "anyref";
+  case ValType::EqRef:
+    return "eqref";
+  case ValType::I31Ref:
+    return "i31ref";
+  case ValType::StructRef:
+    return "structref";
+  case ValType::ArrayRef:
+    return "arrayref";
+  case ValType::ExnRef:
+    return "exnref";
   case ValType::Empty:
     return "void";
   }
@@ -55,28 +82,41 @@ inline const char *valTypeName(ValType t) {
 }
 
 /// Decoded opcode encoding:
-///   0x0000..0x00FF : single-byte core opcodes
-///   0xFC00..0xFCFF : 0xFC prefix (saturating truncs, bulk memory, table ops)
-///   0xFD00..0xFDFF : 0xFD prefix (fixed-width SIMD, sub-opcodes 0..255)
+///   0x0000..0x00FF   : single-byte core, EH, and reference opcodes
+///   0xFB00..0xFBFF   : 0xFB prefix (WasmGC)
+///   0xFC00..0xFCFF   : 0xFC prefix (saturating truncs, bulk memory, table ops)
+///   0xFD00..0xFDFF   : 0xFD prefix (fixed-width SIMD, sub-opcodes 0..255)
+///   0x1FD00..0x1FDFF : 0xFD prefix (relaxed SIMD, sub-opcodes 256..511)
+///   0xFE00..0xFEFF   : 0xFE prefix (threads / atomics)
 namespace op {
-constexpr uint16_t Unreachable = 0x00;
-constexpr uint16_t Nop = 0x01;
-constexpr uint16_t Block = 0x02;
-constexpr uint16_t Loop = 0x03;
-constexpr uint16_t If = 0x04;
-constexpr uint16_t Else = 0x05;
-constexpr uint16_t End = 0x0B;
-constexpr uint16_t Br = 0x0C;
-constexpr uint16_t BrIf = 0x0D;
-constexpr uint16_t BrTable = 0x0E;
-constexpr uint16_t Return = 0x0F;
-constexpr uint16_t Call = 0x10;
-constexpr uint16_t CallIndirect = 0x11;
-constexpr uint16_t ReturnCall = 0x12;
-constexpr uint16_t ReturnCallIndirect = 0x13;
-constexpr uint16_t Drop = 0x1A;
-constexpr uint16_t Select = 0x1B;
-constexpr uint16_t SelectT = 0x1C;
+constexpr uint32_t Unreachable = 0x00;
+constexpr uint32_t Nop = 0x01;
+constexpr uint32_t Block = 0x02;
+constexpr uint32_t Loop = 0x03;
+constexpr uint32_t If = 0x04;
+constexpr uint32_t Else = 0x05;
+constexpr uint32_t Try = 0x06;
+constexpr uint32_t Catch = 0x07;
+constexpr uint32_t Throw = 0x08;
+constexpr uint32_t Rethrow = 0x09;
+constexpr uint32_t ThrowRef = 0x0A;
+constexpr uint32_t End = 0x0B;
+constexpr uint32_t Br = 0x0C;
+constexpr uint32_t BrIf = 0x0D;
+constexpr uint32_t BrTable = 0x0E;
+constexpr uint32_t Return = 0x0F;
+constexpr uint32_t Call = 0x10;
+constexpr uint32_t CallIndirect = 0x11;
+constexpr uint32_t ReturnCall = 0x12;
+constexpr uint32_t ReturnCallIndirect = 0x13;
+constexpr uint32_t CallRef = 0x14;
+constexpr uint32_t ReturnCallRef = 0x15;
+constexpr uint32_t Delegate = 0x18;
+constexpr uint32_t CatchAll = 0x19;
+constexpr uint32_t Drop = 0x1A;
+constexpr uint32_t Select = 0x1B;
+constexpr uint32_t SelectT = 0x1C;
+constexpr uint32_t TryTable = 0x1F;
 constexpr uint16_t LocalGet = 0x20;
 constexpr uint16_t LocalSet = 0x21;
 constexpr uint16_t LocalTee = 0x22;
@@ -254,57 +294,136 @@ constexpr uint16_t I64Extend8S = 0xC2;
 constexpr uint16_t I64Extend16S = 0xC3;
 constexpr uint16_t I64Extend32S = 0xC4;
 
-constexpr uint16_t RefNull = 0xD0;
-constexpr uint16_t RefIsNull = 0xD1;
-constexpr uint16_t RefFunc = 0xD2;
+constexpr uint32_t RefNull = 0xD0;
+constexpr uint32_t RefIsNull = 0xD1;
+constexpr uint32_t RefFunc = 0xD2;
+constexpr uint32_t RefEq = 0xD3;
+constexpr uint32_t RefAsNonNull = 0xD4;
+constexpr uint32_t BrOnNull = 0xD5;
+constexpr uint32_t BrOnNonNull = 0xD6;
+
+// 0xFB prefix (WasmGC)
+constexpr uint32_t PrefixFB = 0xFB00;
 
 // 0xFC prefix
-constexpr uint16_t PrefixFC = 0xFC00;
-constexpr uint16_t I32TruncSatF32S = 0xFC00;
-constexpr uint16_t I32TruncSatF32U = 0xFC01;
-constexpr uint16_t I32TruncSatF64S = 0xFC02;
-constexpr uint16_t I32TruncSatF64U = 0xFC03;
-constexpr uint16_t I64TruncSatF32S = 0xFC04;
-constexpr uint16_t I64TruncSatF32U = 0xFC05;
-constexpr uint16_t I64TruncSatF64S = 0xFC06;
-constexpr uint16_t I64TruncSatF64U = 0xFC07;
-constexpr uint16_t MemoryInit = 0xFC08;
-constexpr uint16_t DataDrop = 0xFC09;
-constexpr uint16_t MemoryCopy = 0xFC0A;
-constexpr uint16_t MemoryFill = 0xFC0B;
-constexpr uint16_t TableInit = 0xFC0C;
-constexpr uint16_t ElemDrop = 0xFC0D;
-constexpr uint16_t TableCopy = 0xFC0E;
-constexpr uint16_t TableGrow = 0xFC0F;
-constexpr uint16_t TableSize = 0xFC10;
-constexpr uint16_t TableFill = 0xFC11;
+constexpr uint32_t PrefixFC = 0xFC00;
+constexpr uint32_t I32TruncSatF32S = 0xFC00;
+constexpr uint32_t I32TruncSatF32U = 0xFC01;
+constexpr uint32_t I32TruncSatF64S = 0xFC02;
+constexpr uint32_t I32TruncSatF64U = 0xFC03;
+constexpr uint32_t I64TruncSatF32S = 0xFC04;
+constexpr uint32_t I64TruncSatF32U = 0xFC05;
+constexpr uint32_t I64TruncSatF64S = 0xFC06;
+constexpr uint32_t I64TruncSatF64U = 0xFC07;
+constexpr uint32_t MemoryInit = 0xFC08;
+constexpr uint32_t DataDrop = 0xFC09;
+constexpr uint32_t MemoryCopy = 0xFC0A;
+constexpr uint32_t MemoryFill = 0xFC0B;
+constexpr uint32_t TableInit = 0xFC0C;
+constexpr uint32_t ElemDrop = 0xFC0D;
+constexpr uint32_t TableCopy = 0xFC0E;
+constexpr uint32_t TableGrow = 0xFC0F;
+constexpr uint32_t TableSize = 0xFC10;
+constexpr uint32_t TableFill = 0xFC11;
 
-// 0xFD prefix (fixed-width SIMD)
-constexpr uint16_t PrefixFD = 0xFD00;
-constexpr uint16_t V128Load = 0xFD00;
-constexpr uint16_t V128Store = 0xFD0B;
-constexpr uint16_t V128Const = 0xFD0C;
-constexpr uint16_t I8x16Shuffle = 0xFD0D;
-constexpr uint16_t I8x16Splat = 0xFD0F;
-constexpr uint16_t I16x8Splat = 0xFD10;
-constexpr uint16_t I32x4Splat = 0xFD11;
-constexpr uint16_t I64x2Splat = 0xFD12;
-constexpr uint16_t F32x4Splat = 0xFD13;
-constexpr uint16_t F64x2Splat = 0xFD14;
-constexpr uint16_t V128Not = 0xFD4D;
-constexpr uint16_t V128And = 0xFD4E;
-constexpr uint16_t V128AndNot = 0xFD4F;
-constexpr uint16_t V128Or = 0xFD50;
-constexpr uint16_t V128Xor = 0xFD51;
-constexpr uint16_t V128Bitselect = 0xFD52;
-constexpr uint16_t V128AnyTrue = 0xFD53;
-constexpr uint16_t I32x4Add = 0xFDAE;
-constexpr uint16_t I32x4Sub = 0xFDB1;
-constexpr uint16_t I32x4Mul = 0xFDB5;
-constexpr uint16_t F32x4Add = 0xFDE4;
-constexpr uint16_t F32x4Sub = 0xFDE5;
-constexpr uint16_t F32x4Mul = 0xFDE6;
-constexpr uint16_t F32x4Div = 0xFDE7;
+// 0xFD prefix (fixed-width SIMD: 0xFD00..0xFDFF, relaxed SIMD: 0x1FD00..0x1FD13)
+constexpr uint32_t PrefixFD = 0xFD00;
+constexpr uint32_t PrefixFDRelaxed = 0x1FD00;
+constexpr uint32_t V128Load = 0xFD00;
+constexpr uint32_t V128Store = 0xFD0B;
+constexpr uint32_t V128Const = 0xFD0C;
+constexpr uint32_t I8x16Shuffle = 0xFD0D;
+constexpr uint32_t I8x16Swizzle = 0xFD0E;
+constexpr uint32_t I8x16Splat = 0xFD0F;
+constexpr uint32_t I16x8Splat = 0xFD10;
+constexpr uint32_t I32x4Splat = 0xFD11;
+constexpr uint32_t I64x2Splat = 0xFD12;
+constexpr uint32_t F32x4Splat = 0xFD13;
+constexpr uint32_t F64x2Splat = 0xFD14;
+constexpr uint32_t V128Not = 0xFD4D;
+constexpr uint32_t V128And = 0xFD4E;
+constexpr uint32_t V128AndNot = 0xFD4F;
+constexpr uint32_t V128Or = 0xFD50;
+constexpr uint32_t V128Xor = 0xFD51;
+constexpr uint32_t V128Bitselect = 0xFD52;
+constexpr uint32_t V128AnyTrue = 0xFD53;
+constexpr uint32_t I32x4Add = 0xFDAE;
+constexpr uint32_t I32x4Sub = 0xFDB1;
+constexpr uint32_t I32x4Mul = 0xFDB5;
+constexpr uint32_t F32x4Add = 0xFDE4;
+constexpr uint32_t F32x4Sub = 0xFDE5;
+constexpr uint32_t F32x4Mul = 0xFDE6;
+constexpr uint32_t F32x4Div = 0xFDE7;
+
+// 0xFE prefix (threads / atomics)
+constexpr uint32_t PrefixFE = 0xFE00;
+constexpr uint32_t MemoryAtomicNotify = 0xFE00;
+constexpr uint32_t MemoryAtomicWait32 = 0xFE01;
+constexpr uint32_t MemoryAtomicWait64 = 0xFE02;
+constexpr uint32_t AtomicFence = 0xFE03;
+constexpr uint32_t I32AtomicLoad = 0xFE10;
+constexpr uint32_t I64AtomicLoad = 0xFE11;
+constexpr uint32_t I32AtomicLoad8U = 0xFE12;
+constexpr uint32_t I32AtomicLoad16U = 0xFE13;
+constexpr uint32_t I64AtomicLoad8U = 0xFE14;
+constexpr uint32_t I64AtomicLoad16U = 0xFE15;
+constexpr uint32_t I64AtomicLoad32U = 0xFE16;
+constexpr uint32_t I32AtomicStore = 0xFE17;
+constexpr uint32_t I64AtomicStore = 0xFE18;
+constexpr uint32_t I32AtomicStore8 = 0xFE19;
+constexpr uint32_t I32AtomicStore16 = 0xFE1A;
+constexpr uint32_t I64AtomicStore8 = 0xFE1B;
+constexpr uint32_t I64AtomicStore16 = 0xFE1C;
+constexpr uint32_t I64AtomicStore32 = 0xFE1D;
+constexpr uint32_t I32AtomicRmwAdd = 0xFE1E;
+constexpr uint32_t I64AtomicRmwAdd = 0xFE1F;
+constexpr uint32_t I32AtomicRmw8AddU = 0xFE20;
+constexpr uint32_t I32AtomicRmw16AddU = 0xFE21;
+constexpr uint32_t I64AtomicRmw8AddU = 0xFE22;
+constexpr uint32_t I64AtomicRmw16AddU = 0xFE23;
+constexpr uint32_t I64AtomicRmw32AddU = 0xFE24;
+constexpr uint32_t I32AtomicRmwSub = 0xFE25;
+constexpr uint32_t I64AtomicRmwSub = 0xFE26;
+constexpr uint32_t I32AtomicRmw8SubU = 0xFE27;
+constexpr uint32_t I32AtomicRmw16SubU = 0xFE28;
+constexpr uint32_t I64AtomicRmw8SubU = 0xFE29;
+constexpr uint32_t I64AtomicRmw16SubU = 0xFE2A;
+constexpr uint32_t I64AtomicRmw32SubU = 0xFE2B;
+constexpr uint32_t I32AtomicRmwAnd = 0xFE2C;
+constexpr uint32_t I64AtomicRmwAnd = 0xFE2D;
+constexpr uint32_t I32AtomicRmw8AndU = 0xFE2E;
+constexpr uint32_t I32AtomicRmw16AndU = 0xFE2F;
+constexpr uint32_t I64AtomicRmw8AndU = 0xFE30;
+constexpr uint32_t I64AtomicRmw16AndU = 0xFE31;
+constexpr uint32_t I64AtomicRmw32AndU = 0xFE32;
+constexpr uint32_t I32AtomicRmwOr = 0xFE33;
+constexpr uint32_t I64AtomicRmwOr = 0xFE34;
+constexpr uint32_t I32AtomicRmw8OrU = 0xFE35;
+constexpr uint32_t I32AtomicRmw16OrU = 0xFE36;
+constexpr uint32_t I64AtomicRmw8OrU = 0xFE37;
+constexpr uint32_t I64AtomicRmw16OrU = 0xFE38;
+constexpr uint32_t I64AtomicRmw32OrU = 0xFE39;
+constexpr uint32_t I32AtomicRmwXor = 0xFE3A;
+constexpr uint32_t I64AtomicRmwXor = 0xFE3B;
+constexpr uint32_t I32AtomicRmw8XorU = 0xFE3C;
+constexpr uint32_t I32AtomicRmw16XorU = 0xFE3D;
+constexpr uint32_t I64AtomicRmw8XorU = 0xFE3E;
+constexpr uint32_t I64AtomicRmw16XorU = 0xFE3F;
+constexpr uint32_t I64AtomicRmw32XorU = 0xFE40;
+constexpr uint32_t I32AtomicRmwXchg = 0xFE41;
+constexpr uint32_t I64AtomicRmwXchg = 0xFE42;
+constexpr uint32_t I32AtomicRmw8XchgU = 0xFE43;
+constexpr uint32_t I32AtomicRmw16XchgU = 0xFE44;
+constexpr uint32_t I64AtomicRmw8XchgU = 0xFE45;
+constexpr uint32_t I64AtomicRmw16XchgU = 0xFE46;
+constexpr uint32_t I64AtomicRmw32XchgU = 0xFE47;
+constexpr uint32_t I32AtomicRmwCmpxchg = 0xFE48;
+constexpr uint32_t I64AtomicRmwCmpxchg = 0xFE49;
+constexpr uint32_t I32AtomicRmw8CmpxchgU = 0xFE4A;
+constexpr uint32_t I32AtomicRmw16CmpxchgU = 0xFE4B;
+constexpr uint32_t I64AtomicRmw8CmpxchgU = 0xFE4C;
+constexpr uint32_t I64AtomicRmw16CmpxchgU = 0xFE4D;
+constexpr uint32_t I64AtomicRmw32CmpxchgU = 0xFE4E;
 } // namespace op
 
 struct FuncType {
@@ -321,6 +440,7 @@ struct Limits {
   uint64_t min = 0;
   uint64_t max = 0;
   bool hasMax = false;
+  bool shared = false;
   bool memory64 = false;
 };
 
@@ -329,6 +449,22 @@ enum class ExternKind : uint8_t {
   Table = 1,
   Memory = 2,
   Global = 3,
+  Tag = 4,
+};
+
+struct Tag {
+  uint8_t attribute = 0;
+  uint32_t typeIdx = 0;
+};
+
+struct TryTableClause {
+  uint8_t kind = 0; // 0: catch, 1: catch_ref, 2: catch_all, 3: catch_all_ref
+  uint32_t tagIdx = 0;
+  uint32_t labelIdx = 0;
+};
+
+struct TryTableData {
+  std::vector<TryTableClause> clauses;
 };
 
 struct Import {
@@ -379,8 +515,8 @@ struct BrTableData {
 struct Insn {
   uint32_t offset = 0;
   uint32_t size = 0;
-  uint16_t opcode = 0;
-  uint16_t flags = 0;
+  uint32_t opcode = 0;
+  uint32_t flags = 0;
   int64_t imm = 0;
   uint64_t imm2 = 0;
 
@@ -423,6 +559,7 @@ struct FuncBody {
   std::vector<Insn> insns;
   std::vector<BrTableData> brTables;
   std::vector<std::array<uint8_t, 16>> v128Imms;
+  std::vector<TryTableData> tryTables;
 };
 
 struct CustomSection {
@@ -456,6 +593,7 @@ struct Module {
   std::vector<uint32_t> funcTypeIndices; // defined functions only
   std::vector<Table> tables;             // defined tables
   std::vector<Memory> memories;          // defined memories
+  std::vector<Tag> tags;                 // defined exception tags
   std::vector<Global> globals;           // defined globals
   std::vector<Export> exports;
   std::optional<uint32_t> startFunc;
@@ -472,11 +610,13 @@ struct Module {
   uint32_t importedTableCount = 0;
   uint32_t importedMemoryCount = 0;
   uint32_t importedGlobalCount = 0;
+  uint32_t importedTagCount = 0;
 
   std::vector<uint32_t> importFuncIndices;   // indices into `imports`
   std::vector<uint32_t> importGlobalIndices; // indices into `imports`
   std::vector<uint32_t> importTableIndices;  // indices into `imports`
   std::vector<uint32_t> importMemoryIndices; // indices into `imports`
+  std::vector<uint32_t> importTagIndices;    // indices into `imports`
   std::map<uint32_t, std::string> exportFuncNames;
   std::map<uint32_t, std::string> exportGlobalNames;
 

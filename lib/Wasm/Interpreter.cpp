@@ -80,6 +80,8 @@ void Interpreter::reset() {
   pages.clear();
   globalVals.clear();
   tables.clear();
+  droppedData.assign(mod.dataSegments.size(), false);
+  droppedElem.assign(mod.elements.size(), false);
   steps = 0;
   depth = 0;
 
@@ -219,15 +221,16 @@ const Interpreter::JumpMap &Interpreter::getJumpMap(const FuncBody &fn) const {
   jm.matchElse.assign(n, UINT32_MAX);
   std::vector<uint32_t> open;
   for (uint32_t i = 0; i < n; ++i) {
-    uint16_t opc = fn.insns[i].opcode;
-    if (opc == op::Block || opc == op::Loop || opc == op::If) {
+    uint32_t opc = fn.insns[i].opcode;
+    if (opc == op::Block || opc == op::Loop || opc == op::If ||
+        opc == op::Try || opc == op::TryTable) {
       open.push_back(i);
     } else if (opc == op::Else) {
       if (!open.empty()) {
         jm.matchElse[open.back()] = i;
         open.push_back(i);
       }
-    } else if (opc == op::End) {
+    } else if (opc == op::End || opc == op::Delegate) {
       if (!open.empty()) {
         uint32_t top = open.back();
         open.pop_back();
@@ -343,8 +346,14 @@ ExecResult Interpreter::execFunc(uint32_t funcIdx, llvm::ArrayRef<WasmVal> args)
       break;
     case op::Unreachable:
       return {false, {}, "trap: unreachable", steps};
+    case op::Throw:
+    case op::ThrowRef:
+    case op::Rethrow:
+      return {false, {}, "trap: uncaught exception", steps};
     case op::Block:
-    case op::Loop: {
+    case op::Loop:
+    case op::Try:
+    case op::TryTable: {
       uint32_t p = 0, r = 0;
       blockArity(mod, ins.imm, p, r);
       bool isLoop = (ins.opcode == op::Loop);
@@ -381,7 +390,19 @@ ExecResult Interpreter::execFunc(uint32_t funcIdx, llvm::ArrayRef<WasmVal> args)
       pc = (endPc != UINT32_MAX) ? endPc + 1 : nInsns;
       break;
     }
-    case op::End: {
+    case op::Catch:
+    case op::CatchAll: {
+      // Normal fallthrough from try body skips catch clauses to matching end.
+      if (!labels.empty()) {
+        pc = labels.back().endPc;
+        labels.pop_back();
+      } else {
+        pc = nInsns;
+      }
+      break;
+    }
+    case op::End:
+    case op::Delegate: {
       if (!labels.empty()) labels.pop_back();
       if (labels.empty()) {
         std::vector<WasmVal> out(ft->results.size());
@@ -504,6 +525,150 @@ ExecResult Interpreter::execFunc(uint32_t funcIdx, llvm::ArrayRef<WasmVal> args)
       globalVals[static_cast<size_t>(ins.imm)] = pop();
       ++pc;
       break;
+    case op::RefNull:
+      stack.push_back({static_cast<ValType>(ins.imm), 0, {}});
+      ++pc;
+      break;
+    case op::RefFunc:
+      stack.push_back({ValType::FuncRef, static_cast<uint64_t>(ins.imm) + 1, {}});
+      ++pc;
+      break;
+    case op::RefIsNull:
+      stack.push_back(WasmVal::i32(pop().raw == 0 ? 1 : 0));
+      ++pc;
+      break;
+    case op::RefEq: {
+      auto b = pop(), a = pop();
+      stack.push_back(WasmVal::i32(a.raw == b.raw ? 1 : 0));
+      ++pc;
+      break;
+    }
+    case op::RefAsNonNull: {
+      auto r = pop();
+      if (r.raw == 0)
+        return {false, {}, "trap: null reference", steps};
+      stack.push_back(r);
+      ++pc;
+      break;
+    }
+    case op::BrOnNull: {
+      auto r = pop();
+      if (r.raw == 0) {
+        if (!doBranch(static_cast<uint32_t>(ins.imm), pc))
+          return {false, {}, "invalid br_on_null depth", steps};
+      } else {
+        stack.push_back(r);
+        ++pc;
+      }
+      break;
+    }
+    case op::BrOnNonNull: {
+      auto r = pop();
+      if (r.raw != 0) {
+        stack.push_back(r);
+        if (!doBranch(static_cast<uint32_t>(ins.imm), pc))
+          return {false, {}, "invalid br_on_non_null depth", steps};
+      } else {
+        ++pc;
+      }
+      break;
+    }
+    case op::TableGet: {
+      uint32_t ti = static_cast<uint32_t>(ins.imm);
+      uint32_t idx = pop().asU32();
+      if (ti >= tables.size() || idx >= tables[ti].size())
+        return {false, {}, "trap: table.get out of bounds", steps};
+      uint64_t v = tables[ti][idx] ? (*tables[ti][idx] + 1ull) : 0ull;
+      stack.push_back({ValType::FuncRef, v, {}});
+      ++pc;
+      break;
+    }
+    case op::TableSet: {
+      uint32_t ti = static_cast<uint32_t>(ins.imm);
+      WasmVal val = pop();
+      uint32_t idx = pop().asU32();
+      if (ti >= tables.size() || idx >= tables[ti].size())
+        return {false, {}, "trap: table.set out of bounds", steps};
+      tables[ti][idx] = val.raw ? std::optional<uint32_t>(static_cast<uint32_t>(val.raw - 1)) : std::nullopt;
+      ++pc;
+      break;
+    }
+    case op::TableSize: {
+      uint32_t ti = static_cast<uint32_t>(ins.imm);
+      uint32_t sz = ti < tables.size() ? static_cast<uint32_t>(tables[ti].size()) : 0;
+      stack.push_back(WasmVal::i32(static_cast<int32_t>(sz)));
+      ++pc;
+      break;
+    }
+    case op::TableGrow: {
+      uint32_t ti = static_cast<uint32_t>(ins.imm);
+      uint32_t delta = pop().asU32();
+      WasmVal initVal = pop();
+      if (ti >= tables.size() || tables[ti].size() + delta > 65536) {
+        stack.push_back(WasmVal::i32(-1));
+      } else {
+        uint32_t old = static_cast<uint32_t>(tables[ti].size());
+        std::optional<uint32_t> elem = initVal.raw
+            ? std::optional<uint32_t>(static_cast<uint32_t>(initVal.raw - 1))
+            : std::nullopt;
+        tables[ti].resize(old + delta, elem);
+        stack.push_back(WasmVal::i32(static_cast<int32_t>(old)));
+      }
+      ++pc;
+      break;
+    }
+    case op::TableFill: {
+      uint32_t ti = static_cast<uint32_t>(ins.imm);
+      uint32_t len = pop().asU32();
+      WasmVal val = pop();
+      uint32_t dst = pop().asU32();
+      if (ti >= tables.size() || static_cast<uint64_t>(dst) + len > tables[ti].size())
+        return {false, {}, "trap: table.fill out of bounds", steps};
+      std::optional<uint32_t> elem = val.raw
+          ? std::optional<uint32_t>(static_cast<uint32_t>(val.raw - 1))
+          : std::nullopt;
+      for (uint32_t i = 0; i < len; ++i)
+        tables[ti][dst + i] = elem;
+      ++pc;
+      break;
+    }
+    case op::TableCopy: {
+      uint32_t dstT = static_cast<uint32_t>(ins.imm);
+      uint32_t srcT = static_cast<uint32_t>(ins.imm2);
+      uint32_t len = pop().asU32(), src = pop().asU32(), dst = pop().asU32();
+      if (dstT >= tables.size() || srcT >= tables.size() ||
+          static_cast<uint64_t>(dst) + len > tables[dstT].size() ||
+          static_cast<uint64_t>(src) + len > tables[srcT].size())
+        return {false, {}, "trap: table.copy out of bounds", steps};
+      std::vector<std::optional<uint32_t>> tmp(tables[srcT].begin() + src,
+                                               tables[srcT].begin() + src + len);
+      for (uint32_t i = 0; i < len; ++i)
+        tables[dstT][dst + i] = tmp[i];
+      ++pc;
+      break;
+    }
+    case op::TableInit: {
+      uint32_t ei = static_cast<uint32_t>(ins.imm);
+      uint32_t ti = static_cast<uint32_t>(ins.imm2);
+      uint32_t len = pop().asU32(), src = pop().asU32(), dst = pop().asU32();
+      if (ti >= tables.size() || ei >= mod.elements.size())
+        return {false, {}, "trap: invalid table.init index", steps};
+      const auto &el = mod.elements[ei];
+      size_t avail = (ei < droppedElem.size() && droppedElem[ei]) ? 0 : el.funcIndices.size();
+      if (static_cast<uint64_t>(src) + len > avail ||
+          static_cast<uint64_t>(dst) + len > tables[ti].size())
+        return {false, {}, "trap: table.init out of bounds", steps};
+      for (uint32_t i = 0; i < len; ++i)
+        tables[ti][dst + i] = el.funcIndices[src + i];
+      ++pc;
+      break;
+    }
+    case op::ElemDrop: {
+      uint32_t ei = static_cast<uint32_t>(ins.imm);
+      if (ei < droppedElem.size()) droppedElem[ei] = true;
+      ++pc;
+      break;
+    }
 
     // Memory loads
     case op::I32Load: case op::I64Load: case op::F32Load: case op::F64Load:
@@ -587,6 +752,26 @@ ExecResult Interpreter::execFunc(uint32_t funcIdx, llvm::ArrayRef<WasmVal> args)
       std::vector<uint8_t> tmp(len, static_cast<uint8_t>(val & 0xFF));
       if (!writeBytes(dst, tmp))
         return {false, {}, "trap: out-of-bounds memory.fill", steps};
+      ++pc;
+      break;
+    }
+    case op::MemoryInit: {
+      uint32_t di = static_cast<uint32_t>(ins.imm);
+      uint32_t len = pop().asU32(), src = pop().asU32(), dst = pop().asU32();
+      if (di >= mod.dataSegments.size())
+        return {false, {}, "trap: invalid memory.init data index", steps};
+      const auto &ds = mod.dataSegments[di];
+      size_t avail = (di < droppedData.size() && droppedData[di]) ? 0 : ds.bytes.size();
+      if (static_cast<uint64_t>(src) + len > avail)
+        return {false, {}, "trap: out-of-bounds memory.init source", steps};
+      if (!writeBytes(dst, llvm::ArrayRef<uint8_t>(ds.bytes).slice(src, len)))
+        return {false, {}, "trap: out-of-bounds memory.init dest", steps};
+      ++pc;
+      break;
+    }
+    case op::DataDrop: {
+      uint32_t di = static_cast<uint32_t>(ins.imm);
+      if (di < droppedData.size()) droppedData[di] = true;
       ++pc;
       break;
     }
@@ -789,8 +974,305 @@ ExecResult Interpreter::execFunc(uint32_t funcIdx, llvm::ArrayRef<WasmVal> args)
       else stack.push_back(WasmVal::i32(static_cast<int32_t>(static_cast<uint32_t>(x))));
       ++pc; break;
     }
-    default:
+    case op::I64TruncF32S: case op::I64TruncSatF32S: {
+      float x = pop().asF32();
+      if (std::isnan(x)) { if (ins.opcode == op::I64TruncF32S) return {false, {}, "trap: invalid conversion", steps}; stack.push_back(WasmVal::i64(0)); }
+      else if (x >= 9223372036854775808.0f) { if (ins.opcode == op::I64TruncF32S) return {false, {}, "trap: overflow", steps}; stack.push_back(WasmVal::i64(INT64_MAX)); }
+      else if (x < -9223372036854775808.0f) { if (ins.opcode == op::I64TruncF32S) return {false, {}, "trap: overflow", steps}; stack.push_back(WasmVal::i64(INT64_MIN)); }
+      else stack.push_back(WasmVal::i64(static_cast<int64_t>(x)));
+      ++pc; break;
+    }
+    case op::I64TruncF64S: case op::I64TruncSatF64S: {
+      double x = pop().asF64();
+      if (std::isnan(x)) { if (ins.opcode == op::I64TruncF64S) return {false, {}, "trap: invalid conversion", steps}; stack.push_back(WasmVal::i64(0)); }
+      else if (x >= 9223372036854775808.0) { if (ins.opcode == op::I64TruncF64S) return {false, {}, "trap: overflow", steps}; stack.push_back(WasmVal::i64(INT64_MAX)); }
+      else if (x < -9223372036854775808.0) { if (ins.opcode == op::I64TruncF64S) return {false, {}, "trap: overflow", steps}; stack.push_back(WasmVal::i64(INT64_MIN)); }
+      else stack.push_back(WasmVal::i64(static_cast<int64_t>(x)));
+      ++pc; break;
+    }
+    case op::I64TruncF32U: case op::I64TruncSatF32U: {
+      float x = pop().asF32();
+      if (std::isnan(x) || x <= -1.0f) { if (ins.opcode == op::I64TruncF32U) return {false, {}, "trap: overflow", steps}; stack.push_back(WasmVal::i64(0)); }
+      else if (x >= 18446744073709551616.0f) { if (ins.opcode == op::I64TruncF32U) return {false, {}, "trap: overflow", steps}; stack.push_back(WasmVal::i64(static_cast<int64_t>(UINT64_MAX))); }
+      else stack.push_back(WasmVal::i64(static_cast<int64_t>(static_cast<uint64_t>(x))));
+      ++pc; break;
+    }
+    case op::I64TruncF64U: case op::I64TruncSatF64U: {
+      double x = pop().asF64();
+      if (std::isnan(x) || x <= -1.0) { if (ins.opcode == op::I64TruncF64U) return {false, {}, "trap: overflow", steps}; stack.push_back(WasmVal::i64(0)); }
+      else if (x >= 18446744073709551616.0) { if (ins.opcode == op::I64TruncF64U) return {false, {}, "trap: overflow", steps}; stack.push_back(WasmVal::i64(static_cast<int64_t>(UINT64_MAX))); }
+      else stack.push_back(WasmVal::i64(static_cast<int64_t>(static_cast<uint64_t>(x))));
+      ++pc; break;
+    }
+    default: {
+      // 0xFE Threads / Atomics (single-threaded deterministic semantics)
+      if ((ins.opcode & 0xFF00u) == op::PrefixFE) {
+        uint8_t sub = static_cast<uint8_t>(ins.opcode & 0xFFu);
+        if (sub == 0x03) { // atomic.fence
+          ++pc;
+          break;
+        }
+        if (sub == 0x00) { // memory.atomic.notify
+          (void)pop(); (void)pop();
+          stack.push_back(WasmVal::i32(0));
+          ++pc;
+          break;
+        }
+        if (sub == 0x01 || sub == 0x02) { // memory.atomic.wait32/64
+          (void)pop(); // timeout
+          WasmVal exp = pop();
+          uint64_t addr = static_cast<uint64_t>(pop().asU32()) + static_cast<uint64_t>(ins.imm);
+          size_t sz = (sub == 0x01) ? 4 : 8;
+          uint8_t buf[8] = {};
+          if (!readBytes(addr, buf, sz))
+            return {false, {}, "trap: out-of-bounds atomic.wait", steps};
+          uint64_t cur = 0;
+          for (size_t i = 0; i < sz; ++i) cur |= static_cast<uint64_t>(buf[i]) << (8 * i);
+          uint64_t want = (sub == 0x01) ? exp.asU32() : exp.asU64();
+          // Return 1 (not-equal) or 2 (timed-out) deterministically.
+          stack.push_back(WasmVal::i32(cur != want ? 1 : 2));
+          ++pc;
+          break;
+        }
+        if (sub >= 0x10 && sub <= 0x16) { // atomic.load*
+          static const bool kIs64[7] = {false, true, false, false, true, true, true};
+          static const size_t kSz[7] = {4, 8, 1, 2, 1, 2, 4};
+          unsigned idx = sub - 0x10;
+          uint64_t addr = static_cast<uint64_t>(pop().asU32()) + static_cast<uint64_t>(ins.imm);
+          uint8_t buf[8] = {};
+          if (!readBytes(addr, buf, kSz[idx]))
+            return {false, {}, "trap: out-of-bounds atomic.load", steps};
+          uint64_t u = 0;
+          for (size_t i = 0; i < kSz[idx]; ++i) u |= static_cast<uint64_t>(buf[i]) << (8 * i);
+          stack.push_back(kIs64[idx] ? WasmVal::i64(static_cast<int64_t>(u))
+                                     : WasmVal::i32(static_cast<int32_t>(u)));
+          ++pc;
+          break;
+        }
+        if (sub >= 0x17 && sub <= 0x1D) { // atomic.store*
+          static const size_t kSz[7] = {4, 8, 1, 2, 1, 2, 4};
+          unsigned idx = sub - 0x17;
+          WasmVal v = pop();
+          uint64_t addr = static_cast<uint64_t>(pop().asU32()) + static_cast<uint64_t>(ins.imm);
+          uint8_t buf[8] = {};
+          for (size_t i = 0; i < kSz[idx]; ++i) buf[i] = static_cast<uint8_t>((v.raw >> (8 * i)) & 0xFF);
+          if (!writeBytes(addr, {buf, kSz[idx]}))
+            return {false, {}, "trap: out-of-bounds atomic.store", steps};
+          ++pc;
+          break;
+        }
+        if (sub >= 0x1E && sub <= 0x4E) { // atomic.rmw.*
+          static const bool kIs64[7] = {false, true, false, false, true, true, true};
+          static const size_t kSz[7] = {4, 8, 1, 2, 1, 2, 4};
+          unsigned grp = (sub - 0x1E) / 7;
+          unsigned lane = (sub - 0x1E) % 7;
+          size_t sz = kSz[lane];
+          uint64_t mask = sz == 8 ? ~0ull : ((1ull << (sz * 8)) - 1ull);
+          WasmVal rhs = pop();
+          WasmVal exp{};
+          if (grp == 6) exp = pop();
+          uint64_t addr = static_cast<uint64_t>(pop().asU32()) + static_cast<uint64_t>(ins.imm);
+          uint8_t buf[8] = {};
+          if (!readBytes(addr, buf, sz))
+            return {false, {}, "trap: out-of-bounds atomic.rmw", steps};
+          uint64_t old = 0;
+          for (size_t i = 0; i < sz; ++i) old |= static_cast<uint64_t>(buf[i]) << (8 * i);
+          uint64_t nv = old;
+          uint64_t rv = rhs.raw & mask;
+          switch (grp) {
+          case 0: nv = (old + rv) & mask; break;
+          case 1: nv = (old - rv) & mask; break;
+          case 2: nv = (old & rv) & mask; break;
+          case 3: nv = (old | rv) & mask; break;
+          case 4: nv = (old ^ rv) & mask; break;
+          case 5: nv = rv; break;
+          case 6: if (old == (exp.raw & mask)) nv = rv; break;
+          }
+          for (size_t i = 0; i < sz; ++i) buf[i] = static_cast<uint8_t>((nv >> (8 * i)) & 0xFF);
+          if (!writeBytes(addr, {buf, sz}))
+            return {false, {}, "trap: out-of-bounds atomic.rmw write", steps};
+          stack.push_back(kIs64[lane] ? WasmVal::i64(static_cast<int64_t>(old))
+                                      : WasmVal::i32(static_cast<int32_t>(old)));
+          ++pc;
+          break;
+        }
+      }
+      // Common 0xFD SIMD ops in the interpreter
+      if ((ins.opcode & 0xFF00u) == op::PrefixFD && (ins.opcode >> 16) == 0) {
+        uint8_t sub = static_cast<uint8_t>(ins.opcode & 0xFFu);
+        auto pushVec = [&](const std::array<uint8_t, 16> &a) { stack.push_back(WasmVal::v128(a)); };
+        bool handled = true;
+        switch (sub) {
+        case 0x00: { // v128.load
+          uint64_t addr = static_cast<uint64_t>(pop().asU32()) + static_cast<uint64_t>(ins.imm);
+          std::array<uint8_t, 16> buf{};
+          if (!readBytes(addr, buf.data(), 16))
+            return {false, {}, "trap: out-of-bounds v128.load", steps};
+          pushVec(buf);
+          break;
+        }
+        case 0x0B: { // v128.store
+          WasmVal v = pop();
+          uint64_t addr = static_cast<uint64_t>(pop().asU32()) + static_cast<uint64_t>(ins.imm);
+          if (!writeBytes(addr, v.vec))
+            return {false, {}, "trap: out-of-bounds v128.store", steps};
+          break;
+        }
+        case 0x0C: { // v128.const
+          std::array<uint8_t, 16> buf{};
+          if (static_cast<size_t>(ins.imm) < fn->v128Imms.size())
+            buf = fn->v128Imms[ins.imm];
+          pushVec(buf);
+          break;
+        }
+        case 0x0D: { // i8x16.shuffle
+          WasmVal b2 = pop(), a2 = pop();
+          std::array<uint8_t, 16> out{};
+          if (static_cast<size_t>(ins.imm) < fn->v128Imms.size()) {
+            const auto &m = fn->v128Imms[ins.imm];
+            for (int i = 0; i < 16; ++i)
+              out[i] = m[i] < 16 ? a2.vec[m[i]] : b2.vec[m[i] & 15];
+          }
+          pushVec(out);
+          break;
+        }
+        case 0x0E: { // i8x16.swizzle
+          WasmVal idx = pop(), src = pop();
+          std::array<uint8_t, 16> out{};
+          for (int i = 0; i < 16; ++i)
+            out[i] = idx.vec[i] < 16 ? src.vec[idx.vec[i]] : 0;
+          pushVec(out);
+          break;
+        }
+        case 0x0F: { // i8x16.splat
+          uint8_t v = static_cast<uint8_t>(pop().asU32());
+          std::array<uint8_t, 16> out{}; out.fill(v); pushVec(out);
+          break;
+        }
+        case 0x10: { // i16x8.splat
+          uint16_t v = static_cast<uint16_t>(pop().asU32());
+          std::array<uint8_t, 16> out{};
+          for (int i = 0; i < 8; ++i) std::memcpy(out.data() + i * 2, &v, 2);
+          pushVec(out);
+          break;
+        }
+        case 0x11: case 0x13: { // i32x4.splat / f32x4.splat
+          uint32_t v = pop().asU32();
+          std::array<uint8_t, 16> out{};
+          for (int i = 0; i < 4; ++i) std::memcpy(out.data() + i * 4, &v, 4);
+          pushVec(out);
+          break;
+        }
+        case 0x12: case 0x14: { // i64x2.splat / f64x2.splat
+          uint64_t v = pop().asU64();
+          std::array<uint8_t, 16> out{};
+          std::memcpy(out.data(), &v, 8); std::memcpy(out.data() + 8, &v, 8);
+          pushVec(out);
+          break;
+        }
+        case 0x15: case 0x16: { // i8x16.extract_lane_s/u
+          WasmVal v = pop();
+          uint8_t x = v.vec[ins.imm & 15];
+          stack.push_back(WasmVal::i32(sub == 0x15 ? static_cast<int8_t>(x) : x));
+          break;
+        }
+        case 0x17: { // i8x16.replace_lane
+          uint8_t s = static_cast<uint8_t>(pop().asU32());
+          WasmVal v = pop(); v.vec[ins.imm & 15] = s; pushVec(v.vec);
+          break;
+        }
+        case 0x18: case 0x19: { // i16x8.extract_lane_s/u
+          WasmVal v = pop(); uint16_t x = 0;
+          std::memcpy(&x, v.vec.data() + (ins.imm & 7) * 2, 2);
+          stack.push_back(WasmVal::i32(sub == 0x18 ? static_cast<int16_t>(x) : x));
+          break;
+        }
+        case 0x1A: { // i16x8.replace_lane
+          uint16_t s = static_cast<uint16_t>(pop().asU32());
+          WasmVal v = pop(); std::memcpy(v.vec.data() + (ins.imm & 7) * 2, &s, 2); pushVec(v.vec);
+          break;
+        }
+        case 0x1B: case 0x1F: { // i32x4 / f32x4 extract_lane
+          WasmVal v = pop(); uint32_t x = 0;
+          std::memcpy(&x, v.vec.data() + (ins.imm & 3) * 4, 4);
+          stack.push_back({sub == 0x1B ? ValType::I32 : ValType::F32, x, {}});
+          break;
+        }
+        case 0x1C: case 0x20: { // i32x4 / f32x4 replace_lane
+          uint32_t s = pop().asU32();
+          WasmVal v = pop(); std::memcpy(v.vec.data() + (ins.imm & 3) * 4, &s, 4); pushVec(v.vec);
+          break;
+        }
+        case 0x1D: case 0x21: { // i64x2 / f64x2 extract_lane
+          WasmVal v = pop(); uint64_t x = 0;
+          std::memcpy(&x, v.vec.data() + (ins.imm & 1) * 8, 8);
+          stack.push_back({sub == 0x1D ? ValType::I64 : ValType::F64, x, {}});
+          break;
+        }
+        case 0x1E: case 0x22: { // i64x2 / f64x2 replace_lane
+          uint64_t s = pop().asU64();
+          WasmVal v = pop(); std::memcpy(v.vec.data() + (ins.imm & 1) * 8, &s, 8); pushVec(v.vec);
+          break;
+        }
+        case 0x4D: { WasmVal a = pop(); for (uint8_t &x : a.vec) x = ~x; pushVec(a.vec); break; }
+        case 0x4E: { WasmVal b2 = pop(), a = pop(); for (int i = 0; i < 16; ++i) a.vec[i] &= b2.vec[i]; pushVec(a.vec); break; }
+        case 0x4F: { WasmVal b2 = pop(), a = pop(); for (int i = 0; i < 16; ++i) a.vec[i] &= ~b2.vec[i]; pushVec(a.vec); break; }
+        case 0x50: { WasmVal b2 = pop(), a = pop(); for (int i = 0; i < 16; ++i) a.vec[i] |= b2.vec[i]; pushVec(a.vec); break; }
+        case 0x51: { WasmVal b2 = pop(), a = pop(); for (int i = 0; i < 16; ++i) a.vec[i] ^= b2.vec[i]; pushVec(a.vec); break; }
+        case 0x52: {
+          WasmVal c = pop(), b2 = pop(), a = pop();
+          for (int i = 0; i < 16; ++i) a.vec[i] = (a.vec[i] & c.vec[i]) | (b2.vec[i] & ~c.vec[i]);
+          pushVec(a.vec);
+          break;
+        }
+        case 0x53: {
+          WasmVal a = pop();
+          bool any = false;
+          for (uint8_t x : a.vec) if (x) any = true;
+          stack.push_back(WasmVal::i32(any ? 1 : 0));
+          break;
+        }
+        case 0x6E: case 0x71: { // i8x16 add/sub
+          WasmVal b2 = pop(), a = pop();
+          for (int i = 0; i < 16; ++i) a.vec[i] = sub == 0x6E ? (a.vec[i] + b2.vec[i]) : (a.vec[i] - b2.vec[i]);
+          pushVec(a.vec);
+          break;
+        }
+        case 0xAE: case 0xB1: case 0xB5: { // i32x4 add/sub/mul
+          WasmVal b2 = pop(), a = pop();
+          for (int i = 0; i < 4; ++i) {
+            uint32_t x = 0, y = 0, r = 0;
+            std::memcpy(&x, a.vec.data() + i * 4, 4);
+            std::memcpy(&y, b2.vec.data() + i * 4, 4);
+            r = sub == 0xAE ? (x + y) : sub == 0xB1 ? (x - y) : (x * y);
+            std::memcpy(a.vec.data() + i * 4, &r, 4);
+          }
+          pushVec(a.vec);
+          break;
+        }
+        case 0xCE: case 0xD1: case 0xD5: { // i64x2 add/sub/mul
+          WasmVal b2 = pop(), a = pop();
+          for (int i = 0; i < 2; ++i) {
+            uint64_t x = 0, y = 0, r = 0;
+            std::memcpy(&x, a.vec.data() + i * 8, 8);
+            std::memcpy(&y, b2.vec.data() + i * 8, 8);
+            r = sub == 0xCE ? (x + y) : sub == 0xD1 ? (x - y) : (x * y);
+            std::memcpy(a.vec.data() + i * 8, &r, 8);
+          }
+          pushVec(a.vec);
+          break;
+        }
+        default:
+          handled = false;
+          break;
+        }
+        if (handled) {
+          ++pc;
+          break;
+        }
+      }
       return {false, {}, llvm::formatv("unmodelled opcode 0x{0:x}", ins.opcode).str(), steps};
+    }
     }
   }
 

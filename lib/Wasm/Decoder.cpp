@@ -186,8 +186,41 @@ struct Reader {
     case 0x7D: return ValType::F32;
     case 0x7C: return ValType::F64;
     case 0x7B: return ValType::V128;
+    case 0x74: return ValType::NoExn;
+    case 0x73: return ValType::NoFunc;
+    case 0x72: return ValType::NoExtern;
     case 0x70: return ValType::FuncRef;
     case 0x6F: return ValType::ExternRef;
+    case 0x6E: return ValType::AnyRef;
+    case 0x6D: return ValType::EqRef;
+    case 0x6C: return ValType::I31Ref;
+    case 0x6B: return ValType::StructRef;
+    case 0x6A: return ValType::ArrayRef;
+    case 0x69: return ValType::ExnRef;
+    case 0x63: // (ref null ht)
+    case 0x64: { // (ref ht)
+      auto ht = readS33();
+      if (!ht)
+        return ht.takeError();
+      if (*ht < 0) {
+        uint8_t hb = static_cast<uint8_t>(*ht & 0x7F);
+        switch (hb) {
+        case 0x74: return ValType::NoExn;
+        case 0x73: return ValType::NoFunc;
+        case 0x72: return ValType::NoExtern;
+        case 0x70: return ValType::FuncRef;
+        case 0x6F: return ValType::ExternRef;
+        case 0x6E: return ValType::AnyRef;
+        case 0x6D: return ValType::EqRef;
+        case 0x6C: return ValType::I31Ref;
+        case 0x6B: return ValType::StructRef;
+        case 0x6A: return ValType::ArrayRef;
+        case 0x69: return ValType::ExnRef;
+        default: return ValType::AnyRef;
+        }
+      }
+      return ValType::FuncRef; // concrete type index ref
+    }
     default:
       return decodeErr(static_cast<uint32_t>(pos - 1),
                        formatv("unsupported value type 0x{0:x}", *b).str());
@@ -200,6 +233,7 @@ struct Reader {
       return flags.takeError();
     Limits lim;
     lim.hasMax = (*flags & 0x01) != 0;
+    lim.shared = (*flags & 0x02) != 0;
     lim.memory64 = (*flags & 0x04) != 0;
     if (lim.memory64) {
       auto mn = readU64();
@@ -250,7 +284,8 @@ struct Reader {
 Error decodeExpr(Reader &r, std::vector<Insn> &insns,
                  std::vector<BrTableData> *brTables,
                  std::vector<std::array<uint8_t, 16>> *v128Imms,
-                 const DecodeOptions &opts, uint64_t &totalInsns) {
+                 const DecodeOptions &opts, uint64_t &totalInsns,
+                 std::vector<TryTableData> *tryTables = nullptr) {
   uint32_t depth = 1;
   while (depth > 0) {
     if (insns.size() >= opts.maxInsnsPerFunc ||
@@ -272,11 +307,16 @@ Error decodeExpr(Reader &r, std::vector<Insn> &insns,
     case op::Drop:
     case op::Select:
     case op::RefIsNull:
+    case op::RefEq:
+    case op::RefAsNonNull:
+    case op::ThrowRef:
+    case op::CatchAll:
       break;
 
     case op::Block:
     case op::Loop:
-    case op::If: {
+    case op::If:
+    case op::Try: {
       if (depth >= opts.maxNesting)
         return decodeErr(startOff, "block nesting depth exceeds limit");
       auto bt = r.readS33();
@@ -286,16 +326,68 @@ Error decodeExpr(Reader &r, std::vector<Insn> &insns,
       ++depth;
       break;
     }
+    case op::TryTable: {
+      if (depth >= opts.maxNesting)
+        return decodeErr(startOff, "block nesting depth exceeds limit");
+      auto bt = r.readS33();
+      if (!bt)
+        return bt.takeError();
+      ins.imm = *bt;
+      auto cnt = r.readU32();
+      if (!cnt)
+        return cnt.takeError();
+      if (*cnt > opts.maxVectorLen)
+        return decodeErr(startOff, "try_table catch count exceeds limit");
+      TryTableData ttd;
+      ttd.clauses.reserve(*cnt);
+      for (uint32_t i = 0; i < *cnt; ++i) {
+        auto kind = r.readByte();
+        if (!kind) return kind.takeError();
+        TryTableClause cl;
+        cl.kind = *kind;
+        if (*kind == 0 || *kind == 1) {
+          auto tag = r.readU32();
+          if (!tag) return tag.takeError();
+          cl.tagIdx = *tag;
+        }
+        auto lbl = r.readU32();
+        if (!lbl) return lbl.takeError();
+        cl.labelIdx = *lbl;
+        ttd.clauses.push_back(cl);
+      }
+      if (tryTables) {
+        ins.imm2 = tryTables->size();
+        tryTables->push_back(std::move(ttd));
+      }
+      ++depth;
+      break;
+    }
     case op::Else:
       break;
     case op::End:
       --depth;
       break;
+    case op::Delegate: {
+      auto rel = r.readU32();
+      if (!rel)
+        return rel.takeError();
+      ins.imm = *rel;
+      if (depth > 1)
+        --depth;
+      break;
+    }
 
+    case op::Catch:
+    case op::Throw:
+    case op::Rethrow:
     case op::Br:
     case op::BrIf:
+    case op::BrOnNull:
+    case op::BrOnNonNull:
     case op::Call:
     case op::ReturnCall:
+    case op::CallRef:
+    case op::ReturnCallRef:
     case op::LocalGet:
     case op::LocalSet:
     case op::LocalTee:
@@ -366,10 +458,13 @@ Error decodeExpr(Reader &r, std::vector<Insn> &insns,
     }
 
     case op::RefNull: {
-      auto rt = r.readValType();
-      if (!rt)
-        return rt.takeError();
-      ins.imm = static_cast<int64_t>(*rt);
+      auto ht = r.readS33();
+      if (!ht)
+        return ht.takeError();
+      if (*ht < 0)
+        ins.imm = static_cast<int64_t>(static_cast<uint8_t>(*ht & 0x7F));
+      else
+        ins.imm = static_cast<int64_t>(ValType::FuncRef);
       break;
     }
 
@@ -423,13 +518,61 @@ Error decodeExpr(Reader &r, std::vector<Insn> &insns,
       break;
     }
 
+    case 0xFB: { // WasmGC prefix
+      auto sub = r.readU32();
+      if (!sub)
+        return sub.takeError();
+      if (*sub > 0xFF)
+        return decodeErr(startOff, formatv("unsupported 0xFB sub-opcode {0}", *sub).str());
+      ins.opcode = op::PrefixFB | *sub;
+      switch (*sub) {
+      case 0x00: case 0x01: // struct.new / struct.new_default (typeidx)
+      case 0x06: case 0x07: // array.new / array.new_default (typeidx)
+      case 0x0B: case 0x0C: case 0x0D: case 0x0E: // array.get / _s / _u / set (typeidx)
+      case 0x10: // array.fill (typeidx)
+      case 0x14: case 0x15: case 0x16: case 0x17: { // ref.test / ref.test null / ref.cast / ref.cast null (heaptype)
+        auto x = (*sub >= 0x14) ? r.readS33() : Expected<int64_t>(r.readU32());
+        if (!x) return x.takeError();
+        ins.imm = *x;
+        break;
+      }
+      case 0x02: case 0x03: case 0x04: case 0x05: // struct.get / _s / _u / set (typeidx, fieldidx)
+      case 0x08: // array.new_fixed (typeidx, n)
+      case 0x09: case 0x0A: // array.new_data / array.new_elem (typeidx, dataidx/elemidx)
+      case 0x11: // array.copy (typeidx dst, typeidx src)
+      case 0x12: case 0x13: { // array.init_data / array.init_elem (typeidx, dataidx/elemidx)
+        auto a = r.readU32(); if (!a) return a.takeError();
+        auto b2 = r.readU32(); if (!b2) return b2.takeError();
+        ins.imm = *a; ins.imm2 = *b2;
+        break;
+      }
+      case 0x18: case 0x19: { // br_on_cast / br_on_cast_fail (flags, labelidx, ht1, ht2)
+        auto fl = r.readByte(); if (!fl) return fl.takeError();
+        auto lbl = r.readU32(); if (!lbl) return lbl.takeError();
+        auto ht1 = r.readS33(); if (!ht1) return ht1.takeError();
+        auto ht2 = r.readS33(); if (!ht2) return ht2.takeError();
+        ins.imm = *lbl;
+        ins.imm2 = (static_cast<uint64_t>(*fl) << 56) |
+                   (static_cast<uint64_t>(static_cast<uint32_t>(*ht1)) & 0xFFFFFFFFu);
+        break;
+      }
+      case 0x0F: // array.len
+      case 0x1A: case 0x1B: // any.convert_extern / extern.convert_any
+      case 0x1C: case 0x1D: case 0x1E: // ref.i31 / i31.get_s / i31.get_u
+        break;
+      default:
+        return decodeErr(startOff, formatv("unsupported 0xFB sub-opcode {0}", *sub).str());
+      }
+      break;
+    }
+
     case 0xFC: {
       auto sub = r.readU32();
       if (!sub)
         return sub.takeError();
       if (*sub > 0xFF)
         return decodeErr(startOff, formatv("unsupported 0xFC sub-opcode {0}", *sub).str());
-      ins.opcode = static_cast<uint16_t>(op::PrefixFC | *sub);
+      ins.opcode = op::PrefixFC | *sub;
       switch (*sub) {
       case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
         break; // saturating truncs
@@ -487,38 +630,65 @@ Error decodeExpr(Reader &r, std::vector<Insn> &insns,
       auto sub = r.readU32();
       if (!sub)
         return sub.takeError();
-      if (*sub > 0xFF)
-        return decodeErr(startOff, formatv("unsupported 0xFD SIMD sub-opcode {0}", *sub).str());
-      ins.opcode = static_cast<uint16_t>(op::PrefixFD | *sub);
-      if (*sub <= 0x0B || *sub == 0x5C || *sub == 0x5D) {
-        // v128.load*, v128.store, v128.load32_zero, v128.load64_zero
-        if (Error e = r.readMemArg(ins))
-          return e;
-      } else if (*sub >= 0x54 && *sub <= 0x5B) {
-        // v128.load{8,16,32,64}_lane / v128.store{8,16,32,64}_lane
-        if (Error e = r.readMemArg(ins))
-          return e;
-        auto lane = r.readByte();
-        if (!lane)
-          return lane.takeError();
-        ins.imm2 |= static_cast<uint64_t>(*lane) << 48;
-      } else if (*sub == 0x0C || *sub == 0x0D) {
-        // v128.const / i8x16.shuffle: 16 bytes
-        auto raw = r.readBytes(16);
-        if (!raw)
-          return raw.takeError();
-        if (v128Imms) {
-          std::array<uint8_t, 16> arr{};
-          std::memcpy(arr.data(), raw->data(), 16);
-          ins.imm = static_cast<int64_t>(v128Imms->size());
-          v128Imms->push_back(arr);
+      if (*sub <= 0xFF) {
+        ins.opcode = op::PrefixFD | *sub;
+        if (*sub <= 0x0B || *sub == 0x5C || *sub == 0x5D) {
+          // v128.load*, v128.store, v128.load32_zero, v128.load64_zero
+          if (Error e = r.readMemArg(ins))
+            return e;
+        } else if (*sub >= 0x54 && *sub <= 0x5B) {
+          // v128.load{8,16,32,64}_lane / v128.store{8,16,32,64}_lane
+          if (Error e = r.readMemArg(ins))
+            return e;
+          auto lane = r.readByte();
+          if (!lane)
+            return lane.takeError();
+          ins.imm2 |= static_cast<uint64_t>(*lane) << 48;
+        } else if (*sub == 0x0C || *sub == 0x0D) {
+          // v128.const / i8x16.shuffle: 16 bytes
+          auto raw = r.readBytes(16);
+          if (!raw)
+            return raw.takeError();
+          if (v128Imms) {
+            std::array<uint8_t, 16> arr{};
+            std::memcpy(arr.data(), raw->data(), 16);
+            ins.imm = static_cast<int64_t>(v128Imms->size());
+            v128Imms->push_back(arr);
+          }
+        } else if (*sub >= 0x15 && *sub <= 0x22) {
+          // extract_lane / replace_lane: 1 lane byte
+          auto lane = r.readByte();
+          if (!lane)
+            return lane.takeError();
+          ins.imm = *lane;
         }
-      } else if (*sub >= 0x15 && *sub <= 0x22) {
-        // extract_lane / replace_lane: 1 lane byte
-        auto lane = r.readByte();
-        if (!lane)
-          return lane.takeError();
-        ins.imm = *lane;
+      } else if (*sub <= 0x113) {
+        // Relaxed SIMD proposal (0xFD 0x100 .. 0xFD 0x113): no immediates
+        ins.opcode = op::PrefixFDRelaxed | (*sub - 0x100);
+      } else {
+        return decodeErr(startOff, formatv("unsupported 0xFD SIMD sub-opcode {0}", *sub).str());
+      }
+      break;
+    }
+
+    case 0xFE: { // Threads / Atomics prefix
+      auto sub = r.readU32();
+      if (!sub)
+        return sub.takeError();
+      if (*sub > 0x4E)
+        return decodeErr(startOff, formatv("unsupported 0xFE atomic sub-opcode {0}", *sub).str());
+      ins.opcode = op::PrefixFE | *sub;
+      if (*sub == 0x03) {
+        // atomic.fence takes 1 reserved zero byte
+        auto zero = r.readByte();
+        if (!zero)
+          return zero.takeError();
+        ins.imm = *zero;
+      } else if (*sub <= 0x02 || (*sub >= 0x10 && *sub <= 0x4E)) {
+        if (Error e = r.readMemArg(ins))
+          return e;
+      } else {
+        return decodeErr(startOff, formatv("unsupported 0xFE atomic sub-opcode {0}", *sub).str());
       }
       break;
     }
@@ -657,33 +827,82 @@ kraftwerk::wasm::decodeModule(llvm::ArrayRef<uint8_t> bytes,
       break;
     }
 
-    case 1: { // Type section
+    case 1: { // Type section (Core + WasmGC rec/sub/struct/array)
+      auto readStorageType = [&]() -> Error {
+        if (sec.atEnd())
+          return decodeErr(static_cast<uint32_t>(sec.pos), "unexpected end in storage type");
+        uint8_t pk = sec.buf[sec.pos];
+        if (pk == 0x78 || pk == 0x77) { // packed i8 / i16
+          ++sec.pos;
+          return Error::success();
+        }
+        auto vt = sec.readValType();
+        if (!vt) return vt.takeError();
+        return Error::success();
+      };
+      auto readSubType = [&]() -> Error {
+        auto form = sec.readByte();
+        if (!form) return form.takeError();
+        uint8_t comp = *form;
+        if (comp == 0x50 || comp == 0x4F) { // sub / sub_final
+          auto nsup = sec.readU32(); if (!nsup) return nsup.takeError();
+          for (uint32_t s = 0; s < *nsup; ++s) {
+            auto si = sec.readU32(); if (!si) return si.takeError();
+          }
+          auto cf = sec.readByte(); if (!cf) return cf.takeError();
+          comp = *cf;
+        }
+        if (comp == 0x60) { // func
+          FuncType ft;
+          auto np = sec.readU32(); if (!np) return np.takeError();
+          if (*np > opts.maxVectorLen) return decodeErr(secStart, "too many params");
+          ft.params.reserve(*np);
+          for (uint32_t j = 0; j < *np; ++j) {
+            auto vt = sec.readValType(); if (!vt) return vt.takeError();
+            ft.params.push_back(*vt);
+          }
+          auto nr = sec.readU32(); if (!nr) return nr.takeError();
+          if (*nr > opts.maxVectorLen) return decodeErr(secStart, "too many results");
+          ft.results.reserve(*nr);
+          for (uint32_t j = 0; j < *nr; ++j) {
+            auto vt = sec.readValType(); if (!vt) return vt.takeError();
+            ft.results.push_back(*vt);
+          }
+          mod->types.push_back(std::move(ft));
+        } else if (comp == 0x5F) { // struct
+          auto nf = sec.readU32(); if (!nf) return nf.takeError();
+          if (*nf > opts.maxVectorLen) return decodeErr(secStart, "too many struct fields");
+          for (uint32_t j = 0; j < *nf; ++j) {
+            if (Error e = readStorageType()) return e;
+            auto mut = sec.readByte(); if (!mut) return mut.takeError();
+          }
+          mod->types.push_back(FuncType{}); // placeholder to preserve type indices
+        } else if (comp == 0x5E) { // array
+          if (Error e = readStorageType()) return e;
+          auto mut = sec.readByte(); if (!mut) return mut.takeError();
+          mod->types.push_back(FuncType{});
+        } else {
+          return decodeErr(static_cast<uint32_t>(sec.pos - 1),
+                           formatv("unsupported type form 0x{0:x}", comp).str());
+        }
+        return Error::success();
+      };
       auto cnt = sec.readU32();
       if (!cnt) return cnt.takeError();
       if (*cnt > opts.maxTypes) return decodeErr(secStart, "too many types");
       mod->types.reserve(*cnt);
       for (uint32_t i = 0; i < *cnt; ++i) {
-        auto form = sec.readByte();
-        if (!form) return form.takeError();
-        if (*form != 0x60)
-          return decodeErr(static_cast<uint32_t>(sec.pos - 1),
-                           formatv("unsupported type form 0x{0:x}", *form).str());
-        FuncType ft;
-        auto np = sec.readU32(); if (!np) return np.takeError();
-        if (*np > opts.maxVectorLen) return decodeErr(secStart, "too many params");
-        ft.params.reserve(*np);
-        for (uint32_t j = 0; j < *np; ++j) {
-          auto vt = sec.readValType(); if (!vt) return vt.takeError();
-          ft.params.push_back(*vt);
+        if (!sec.atEnd() && sec.buf[sec.pos] == 0x4E) { // rec group
+          ++sec.pos;
+          auto rcnt = sec.readU32(); if (!rcnt) return rcnt.takeError();
+          if (mod->types.size() + *rcnt > opts.maxTypes)
+            return decodeErr(secStart, "too many types in rec group");
+          for (uint32_t r2 = 0; r2 < *rcnt; ++r2) {
+            if (Error e = readSubType()) return e;
+          }
+        } else {
+          if (Error e = readSubType()) return e;
         }
-        auto nr = sec.readU32(); if (!nr) return nr.takeError();
-        if (*nr > opts.maxVectorLen) return decodeErr(secStart, "too many results");
-        ft.results.reserve(*nr);
-        for (uint32_t j = 0; j < *nr; ++j) {
-          auto vt = sec.readValType(); if (!vt) return vt.takeError();
-          ft.results.push_back(*vt);
-        }
-        mod->types.push_back(std::move(ft));
       }
       break;
     }
@@ -738,6 +957,15 @@ kraftwerk::wasm::decodeModule(llvm::ArrayRef<uint8_t> bytes,
           mod->importedGlobalCount++;
           break;
         }
+        case 4: {
+          imp.kind = ExternKind::Tag;
+          auto attr = sec.readByte(); if (!attr) return attr.takeError();
+          auto ti = sec.readU32(); if (!ti) return ti.takeError();
+          imp.typeIdx = *ti;
+          mod->importTagIndices.push_back(idx);
+          mod->importedTagCount++;
+          break;
+        }
         default:
           return decodeErr(static_cast<uint32_t>(sec.pos - 1), "unsupported import kind");
         }
@@ -765,8 +993,19 @@ kraftwerk::wasm::decodeModule(llvm::ArrayRef<uint8_t> bytes,
       if (!cnt) return cnt.takeError();
       if (*cnt > opts.maxVectorLen) return decodeErr(secStart, "too many tables");
       for (uint32_t i = 0; i < *cnt; ++i) {
+        // Wasm 3.0 / GC: optional 0x40 0x00 prefix followed by tabletype + init expr.
+        bool hasInit = false;
+        if (sec.remaining() >= 2 && sec.buf[sec.pos] == 0x40 && sec.buf[sec.pos + 1] == 0x00) {
+          sec.pos += 2;
+          hasInit = true;
+        }
         auto et = sec.readValType(); if (!et) return et.takeError();
         auto lim = sec.readLimits(); if (!lim) return lim.takeError();
+        if (hasInit) {
+          std::vector<Insn> initExpr;
+          if (Error e = decodeExpr(sec, initExpr, nullptr, nullptr, opts, totalInsns))
+            return e;
+        }
         mod->tables.push_back({*et, *lim});
       }
       break;
@@ -810,7 +1049,7 @@ kraftwerk::wasm::decodeModule(llvm::ArrayRef<uint8_t> bytes,
         auto nm = sec.readString(65536); if (!nm) return nm.takeError();
         auto k = sec.readByte(); if (!k) return k.takeError();
         auto idx = sec.readU32(); if (!idx) return idx.takeError();
-        if (*k > 3)
+        if (*k > 4)
           return decodeErr(static_cast<uint32_t>(sec.pos), "invalid export kind");
         Export ex{std::move(*nm), static_cast<ExternKind>(*k), *idx};
         if (ex.kind == ExternKind::Func && !mod->exportFuncNames.count(ex.index))
@@ -916,7 +1155,7 @@ kraftwerk::wasm::decodeModule(llvm::ArrayRef<uint8_t> bytes,
           fn.locals.insert(fn.locals.end(), *lcnt, *lt);
         }
         if (Error e = decodeExpr(br, fn.insns, &fn.brTables, &fn.v128Imms,
-                                 opts, totalInsns))
+                                 opts, totalInsns, &fn.tryTables))
           return e;
         if (!br.atEnd())
           mod->warnings.push_back(
@@ -961,6 +1200,19 @@ kraftwerk::wasm::decodeModule(llvm::ArrayRef<uint8_t> bytes,
       auto dc = sec.readU32();
       if (!dc) return dc.takeError();
       mod->dataCount = *dc;
+      break;
+    }
+
+    case 13: { // Tag section (Exception Handling)
+      auto cnt = sec.readU32();
+      if (!cnt) return cnt.takeError();
+      if (*cnt > opts.maxVectorLen) return decodeErr(secStart, "too many tags");
+      mod->tags.reserve(*cnt);
+      for (uint32_t i = 0; i < *cnt; ++i) {
+        auto attr = sec.readByte(); if (!attr) return attr.takeError();
+        auto ti = sec.readU32(); if (!ti) return ti.takeError();
+        mod->tags.push_back({*attr, *ti});
+      }
       break;
     }
 

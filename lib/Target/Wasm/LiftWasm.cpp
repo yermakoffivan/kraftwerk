@@ -70,8 +70,17 @@ Type toMLIRType(OpBuilder &b, ValType vt) {
   case ValType::V128:
     return VectorType::get({16}, b.getI8Type());
   case ValType::FuncRef:
+  case ValType::NoFunc:
     return FuncRefType::get(b.getContext());
   case ValType::ExternRef:
+  case ValType::NoExtern:
+  case ValType::AnyRef:
+  case ValType::EqRef:
+  case ValType::I31Ref:
+  case ValType::StructRef:
+  case ValType::ArrayRef:
+  case ValType::ExnRef:
+  case ValType::NoExn:
     return ExternRefType::get(b.getContext());
   case ValType::Empty:
     return Type();
@@ -238,6 +247,872 @@ struct FuncLifter {
     return vector::BitCastOp::create(b, loc, target, v);
   }
 
+  const FuncType *tagFuncType(uint32_t tagIdx) const {
+    uint32_t tidx = UINT32_MAX;
+    if (tagIdx < mod.importedTagCount)
+      tidx = mod.imports[mod.importTagIndices[tagIdx]].typeIdx;
+    else if (tagIdx - mod.importedTagCount < mod.tags.size())
+      tidx = mod.tags[tagIdx - mod.importedTagCount].typeIdx;
+    return tidx < mod.types.size() ? &mod.types[tidx] : nullptr;
+  }
+
+  /// Lifts all 0xFE Threads / Atomic instructions.
+  bool liftAtomic(const Insn &ins, Location loc) {
+    uint8_t sub = static_cast<uint8_t>(ins.opcode & 0xFFu);
+    if (sub == 0x03) { // atomic.fence
+      curMem = AtomicFenceOp::create(b, loc, memTy, curMem);
+      return true;
+    }
+    if (sub == 0x00) { // memory.atomic.notify
+      Value count = popVal(b.getI32Type(), loc);
+      Value addr = popVal(b.getI32Type(), loc);
+      auto op = AtomicNotifyOp::create(b, loc, b.getI32Type(), memTy, curMem,
+                                       addr, count,
+                                       b.getI32IntegerAttr(ins.memIdx()),
+                                       b.getI64IntegerAttr(ins.imm));
+      curMem = op.getNewMem();
+      pushVal(op.getWoken());
+      return true;
+    }
+    if (sub == 0x01 || sub == 0x02) { // memory.atomic.wait32 / wait64
+      Value timeout = popVal(b.getI64Type(), loc);
+      Type expTy = sub == 0x01 ? b.getI32Type() : b.getI64Type();
+      Value expected = popVal(expTy, loc);
+      Value addr = popVal(b.getI32Type(), loc);
+      auto op = AtomicWaitOp::create(b, loc, b.getI32Type(), memTy, curMem,
+                                     addr, expected, timeout,
+                                     b.getI32IntegerAttr(ins.memIdx()),
+                                     b.getI64IntegerAttr(ins.imm));
+      curMem = op.getNewMem();
+      pushVal(op.getStatus());
+      return true;
+    }
+    if (sub >= 0x10 && sub <= 0x16) { // atomic.load*
+      static const bool kIs64[7] = {false, true, false, false, true, true, true};
+      static const int32_t kWidth[7] = {32, 64, 8, 16, 8, 16, 32};
+      unsigned idx = sub - 0x10;
+      Type resTy = kIs64[idx] ? b.getI64Type() : b.getI32Type();
+      Value addr = popVal(b.getI32Type(), loc);
+      auto op = AtomicLoadOp::create(b, loc, resTy, memTy, curMem, addr,
+                                     b.getI32IntegerAttr(ins.memIdx()),
+                                     b.getI64IntegerAttr(ins.imm),
+                                     b.getI32IntegerAttr(kWidth[idx]));
+      curMem = op.getNewMem();
+      pushVal(op.getResult());
+      return true;
+    }
+    if (sub >= 0x17 && sub <= 0x1D) { // atomic.store*
+      static const bool kIs64[7] = {false, true, false, false, true, true, true};
+      static const int32_t kWidth[7] = {32, 64, 8, 16, 8, 16, 32};
+      unsigned idx = sub - 0x17;
+      Type valTy = kIs64[idx] ? b.getI64Type() : b.getI32Type();
+      Value val = popVal(valTy, loc);
+      Value addr = popVal(b.getI32Type(), loc);
+      curMem = AtomicStoreOp::create(b, loc, memTy, curMem, addr, val,
+                                     b.getI32IntegerAttr(ins.memIdx()),
+                                     b.getI64IntegerAttr(ins.imm),
+                                     b.getI32IntegerAttr(kWidth[idx]));
+      return true;
+    }
+    if (sub >= 0x1E && sub <= 0x4E) {
+      static const bool kIs64[7] = {false, true, false, false, true, true, true};
+      static const int32_t kWidth[7] = {32, 64, 8, 16, 8, 16, 32};
+      static const char *kOps[6] = {"add", "sub", "and", "or", "xor", "xchg"};
+      unsigned group = (sub - 0x1E) / 7;
+      unsigned lane = (sub - 0x1E) % 7;
+      Type valTy = kIs64[lane] ? b.getI64Type() : b.getI32Type();
+      if (group < 6) {
+        Value val = popVal(valTy, loc);
+        Value addr = popVal(b.getI32Type(), loc);
+        auto op = AtomicRmwOp::create(b, loc, valTy, memTy, curMem, addr, val,
+                                      b.getI32IntegerAttr(ins.memIdx()),
+                                      b.getI64IntegerAttr(ins.imm),
+                                      b.getI32IntegerAttr(kWidth[lane]),
+                                      b.getStringAttr(kOps[group]));
+        curMem = op.getNewMem();
+        pushVal(op.getOldVal());
+        return true;
+      }
+      // group == 6: cmpxchg
+      Value repl = popVal(valTy, loc);
+      Value expected = popVal(valTy, loc);
+      Value addr = popVal(b.getI32Type(), loc);
+      auto op = AtomicCmpxchgOp::create(b, loc, valTy, memTy, curMem, addr,
+                                        expected, repl,
+                                        b.getI32IntegerAttr(ins.memIdx()),
+                                        b.getI64IntegerAttr(ins.imm),
+                                        b.getI32IntegerAttr(kWidth[lane]));
+      curMem = op.getNewMem();
+      pushVal(op.getOldVal());
+      return true;
+    }
+    return false;
+  }
+
+  /// Lifts all 0xFD Fixed-Width SIMD (0xFD00..0xFDFF) and Relaxed SIMD
+  /// (0x1FD00..0x1FD13) instructions into MLIR vector/arith/math/wasm ops.
+  bool liftSimd(const Insn &ins, Location loc) {
+    auto vb = VectorType::get({16}, b.getI8Type());
+    auto v16i8 = vb;
+    auto v8i16 = VectorType::get({8}, b.getI16Type());
+    auto v4i32 = VectorType::get({4}, b.getI32Type());
+    auto v2i64 = VectorType::get({2}, b.getI64Type());
+    auto v4f32 = VectorType::get({4}, b.getF32Type());
+    auto v2f64 = VectorType::get({2}, b.getF64Type());
+
+    auto popV = [&](VectorType ty) -> Value { return castVec(popVal(vb, loc), ty, loc); };
+    auto pushV = [&](Value v) { pushVal(castVec(v, vb, loc)); };
+
+    auto emitIntCmp = [&](VectorType ty, arith::CmpIPredicate pred) {
+      Value r = popV(ty), l = popV(ty);
+      Value c = arith::CmpIOp::create(b, loc, pred, l, r);
+      pushV(arith::ExtSIOp::create(b, loc, ty, c));
+    };
+    auto emitFltCmp = [&](VectorType fty, VectorType ity, arith::CmpFPredicate pred) {
+      Value r = popV(fty), l = popV(fty);
+      Value c = arith::CmpFOp::create(b, loc, pred, l, r);
+      pushV(arith::ExtSIOp::create(b, loc, ity, c));
+    };
+    auto emitAllTrue = [&](VectorType ty, int64_t n) {
+      Value v = popV(ty);
+      Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(ty));
+      Value nz = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ne, v, z);
+      Value acc = vector::ExtractOp::create(b, loc, nz, ArrayRef<int64_t>{0});
+      for (int64_t i = 1; i < n; ++i)
+        acc = arith::AndIOp::create(b, loc, acc,
+                                    vector::ExtractOp::create(b, loc, nz, ArrayRef<int64_t>{i}));
+      pushVal(arith::ExtUIOp::create(b, loc, b.getI32Type(), acc));
+    };
+    auto emitBitmask = [&](VectorType ty, int64_t n) {
+      Value v = popV(ty);
+      Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(ty));
+      Value neg = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, v, z);
+      Value res = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(0));
+      for (int64_t i = 0; i < n; ++i) {
+        Value bit = arith::ExtUIOp::create(
+            b, loc, b.getI32Type(),
+            vector::ExtractOp::create(b, loc, neg, ArrayRef<int64_t>{i}));
+        if (i > 0)
+          bit = arith::ShLIOp::create(
+              b, loc, bit, arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(i)));
+        res = arith::OrIOp::create(b, loc, res, bit);
+      }
+      pushVal(res);
+    };
+    auto emitShift = [&](VectorType ty, unsigned elemBits, int kind) {
+      // kind: 0 = shl, 1 = shr_s, 2 = shr_u
+      Value cnt32 = popVal(b.getI32Type(), loc);
+      Value masked = arith::AndIOp::create(
+          b, loc, cnt32,
+          arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(elemBits - 1)));
+      Type elemTy = ty.getElementType();
+      Value s = elemBits < 32 ? Value(arith::TruncIOp::create(b, loc, elemTy, masked))
+                : elemBits > 32 ? Value(arith::ExtUIOp::create(b, loc, elemTy, masked))
+                                : masked;
+      Value sv = vector::BroadcastOp::create(b, loc, ty, s);
+      Value v = popV(ty);
+      Value r = kind == 0   ? Value(arith::ShLIOp::create(b, loc, v, sv))
+                : kind == 1 ? Value(arith::ShRSIOp::create(b, loc, v, sv))
+                            : Value(arith::ShRUIOp::create(b, loc, v, sv));
+      pushV(r);
+    };
+    auto emitSatBin = [&](VectorType ty, bool isSub, bool isSigned) {
+      int64_t n = ty.getNumElements();
+      unsigned bits = cast<IntegerType>(ty.getElementType()).getWidth();
+      auto wideTy = VectorType::get({n}, b.getI32Type());
+      Value r = popV(ty), l = popV(ty);
+      Value lw = isSigned ? Value(arith::ExtSIOp::create(b, loc, wideTy, l))
+                          : Value(arith::ExtUIOp::create(b, loc, wideTy, l));
+      Value rw = isSigned ? Value(arith::ExtSIOp::create(b, loc, wideTy, r))
+                          : Value(arith::ExtUIOp::create(b, loc, wideTy, r));
+      Value sum = isSub ? Value(arith::SubIOp::create(b, loc, lw, rw))
+                        : Value(arith::AddIOp::create(b, loc, lw, rw));
+      int32_t lo = isSigned ? -(1 << (bits - 1)) : 0;
+      int32_t hi = isSigned ? ((1 << (bits - 1)) - 1) : ((1 << bits) - 1);
+      Value vLo = vector::BroadcastOp::create(
+          b, loc, wideTy, arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(lo)));
+      Value vHi = vector::BroadcastOp::create(
+          b, loc, wideTy, arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(hi)));
+      Value clamped = arith::MinSIOp::create(b, loc, arith::MaxSIOp::create(b, loc, sum, vLo), vHi);
+      pushV(arith::TruncIOp::create(b, loc, ty, clamped));
+    };
+    auto emitNarrow = [&](VectorType srcTy, VectorType dstTy, bool isSigned) {
+      int64_t n = srcTy.getNumElements();
+      unsigned dstBits = cast<IntegerType>(dstTy.getElementType()).getWidth();
+      int64_t lo = isSigned ? -(1ll << (dstBits - 1)) : 0;
+      int64_t hi = isSigned ? ((1ll << (dstBits - 1)) - 1) : ((1ll << dstBits) - 1);
+      Type sElem = srcTy.getElementType();
+      Value vLo = vector::BroadcastOp::create(
+          b, loc, srcTy, arith::ConstantOp::create(b, loc, b.getIntegerAttr(sElem, lo)));
+      Value vHi = vector::BroadcastOp::create(
+          b, loc, srcTy, arith::ConstantOp::create(b, loc, b.getIntegerAttr(sElem, hi)));
+      auto halfDstTy = VectorType::get({n}, dstTy.getElementType());
+      auto clampTrunc = [&](Value v) {
+        Value cl = arith::MinSIOp::create(b, loc, arith::MaxSIOp::create(b, loc, v, vLo), vHi);
+        return arith::TruncIOp::create(b, loc, halfDstTy, cl);
+      };
+      Value b2 = clampTrunc(popV(srcTy));
+      Value a2 = clampTrunc(popV(srcTy));
+      SmallVector<int64_t> mask;
+      for (int64_t i = 0; i < 2 * n; ++i) mask.push_back(i);
+      pushV(vector::ShuffleOp::create(b, loc, a2, b2, mask));
+    };
+    auto emitExtendHalf = [&](VectorType srcTy, VectorType dstTy, bool high, bool isSigned) {
+      int64_t half = srcTy.getNumElements() / 2;
+      Value v = popV(srcTy);
+      SmallVector<int64_t> mask;
+      for (int64_t i = 0; i < half; ++i) mask.push_back(high ? half + i : i);
+      Value sub = vector::ShuffleOp::create(b, loc, v, v, mask);
+      pushV(isSigned ? Value(arith::ExtSIOp::create(b, loc, dstTy, sub))
+                     : Value(arith::ExtUIOp::create(b, loc, dstTy, sub)));
+    };
+    auto emitExtMul = [&](VectorType srcTy, VectorType dstTy, bool high, bool isSigned) {
+      int64_t half = srcTy.getNumElements() / 2;
+      Value r = popV(srcTy), l = popV(srcTy);
+      SmallVector<int64_t> mask;
+      for (int64_t i = 0; i < half; ++i) mask.push_back(high ? half + i : i);
+      Value ls = vector::ShuffleOp::create(b, loc, l, l, mask);
+      Value rs = vector::ShuffleOp::create(b, loc, r, r, mask);
+      Value lw = isSigned ? Value(arith::ExtSIOp::create(b, loc, dstTy, ls))
+                          : Value(arith::ExtUIOp::create(b, loc, dstTy, ls));
+      Value rw = isSigned ? Value(arith::ExtSIOp::create(b, loc, dstTy, rs))
+                          : Value(arith::ExtUIOp::create(b, loc, dstTy, rs));
+      pushV(arith::MulIOp::create(b, loc, lw, rw));
+    };
+    auto emitExtAddPairwise = [&](VectorType srcTy, VectorType dstTy, bool isSigned) {
+      int64_t pairs = dstTy.getNumElements();
+      Value v = popV(srcTy);
+      SmallVector<int64_t> evenMask, oddMask;
+      for (int64_t i = 0; i < pairs; ++i) {
+        evenMask.push_back(2 * i);
+        oddMask.push_back(2 * i + 1);
+      }
+      Value ev = vector::ShuffleOp::create(b, loc, v, v, evenMask);
+      Value od = vector::ShuffleOp::create(b, loc, v, v, oddMask);
+      Value ew = isSigned ? Value(arith::ExtSIOp::create(b, loc, dstTy, ev))
+                          : Value(arith::ExtUIOp::create(b, loc, dstTy, ev));
+      Value ow = isSigned ? Value(arith::ExtSIOp::create(b, loc, dstTy, od))
+                          : Value(arith::ExtUIOp::create(b, loc, dstTy, od));
+      pushV(arith::AddIOp::create(b, loc, ew, ow));
+    };
+    auto emitAvgrU = [&](VectorType ty) {
+      int64_t n = ty.getNumElements();
+      auto wideTy = VectorType::get({n}, b.getI32Type());
+      Value r = arith::ExtUIOp::create(b, loc, wideTy, popV(ty));
+      Value l = arith::ExtUIOp::create(b, loc, wideTy, popV(ty));
+      Value one = vector::BroadcastOp::create(
+          b, loc, wideTy, arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1)));
+      Value sum = arith::AddIOp::create(b, loc, arith::AddIOp::create(b, loc, l, r), one);
+      Value avg = arith::ShRUIOp::create(b, loc, sum, one);
+      pushV(arith::TruncIOp::create(b, loc, ty, avg));
+    };
+    auto emitSwizzle = [&]() {
+      Value idx = popV(v16i8);
+      Value src = popV(v16i8);
+      Value res = arith::ConstantOp::create(b, loc, b.getZeroAttr(v16i8));
+      Value c16 = arith::ConstantOp::create(b, loc, b.getI8IntegerAttr(16));
+      Value z8 = arith::ConstantOp::create(b, loc, b.getI8IntegerAttr(0));
+      for (int64_t i = 0; i < 16; ++i) {
+        Value ix = vector::ExtractOp::create(b, loc, idx, ArrayRef<int64_t>{i});
+        Value inB = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, ix, c16);
+        Value safeIx = arith::SelectOp::create(b, loc, inB, ix, z8);
+        Value safeIdx = arith::IndexCastUIOp::create(b, loc, b.getIndexType(), safeIx);
+        Value elem = vector::ExtractOp::create(b, loc, src, OpFoldResult(safeIdx));
+        Value outElem = arith::SelectOp::create(b, loc, inB, elem, z8);
+        res = vector::InsertOp::create(b, loc, outElem, res, ArrayRef<int64_t>{i});
+      }
+      pushV(res);
+    };
+    auto emitQ15MulrSatS = [&]() {
+      auto v8i32 = VectorType::get({8}, b.getI32Type());
+      Value r = arith::ExtSIOp::create(b, loc, v8i32, popV(v8i16));
+      Value l = arith::ExtSIOp::create(b, loc, v8i32, popV(v8i16));
+      Value prod = arith::MulIOp::create(b, loc, l, r);
+      Value bias = vector::BroadcastOp::create(
+          b, loc, v8i32, arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(0x4000)));
+      Value sh = vector::BroadcastOp::create(
+          b, loc, v8i32, arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(15)));
+      Value res = arith::ShRSIOp::create(b, loc, arith::AddIOp::create(b, loc, prod, bias), sh);
+      Value lo = vector::BroadcastOp::create(
+          b, loc, v8i32, arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(-32768)));
+      Value hi = vector::BroadcastOp::create(
+          b, loc, v8i32, arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(32767)));
+      res = arith::MinSIOp::create(b, loc, arith::MaxSIOp::create(b, loc, res, lo), hi);
+      pushV(arith::TruncIOp::create(b, loc, v8i16, res));
+    };
+    auto emitTruncSatF32x4 = [&](bool isSigned) {
+      Value v = popV(v4f32);
+      Value res = arith::ConstantOp::create(b, loc, b.getZeroAttr(v4i32));
+      for (int64_t i = 0; i < 4; ++i) {
+        Value f = vector::ExtractOp::create(b, loc, v, ArrayRef<int64_t>{i});
+        Value cv = TruncOp::create(b, loc, b.getI32Type(), f,
+                                   b.getBoolAttr(isSigned), b.getBoolAttr(true));
+        res = vector::InsertOp::create(b, loc, cv, res, ArrayRef<int64_t>{i});
+      }
+      pushV(res);
+    };
+    auto emitTruncSatF64x2Zero = [&](bool isSigned) {
+      Value v = popV(v2f64);
+      Value res = arith::ConstantOp::create(b, loc, b.getZeroAttr(v4i32));
+      for (int64_t i = 0; i < 2; ++i) {
+        Value f = vector::ExtractOp::create(b, loc, v, ArrayRef<int64_t>{i});
+        Value cv = TruncOp::create(b, loc, b.getI32Type(), f,
+                                   b.getBoolAttr(isSigned), b.getBoolAttr(true));
+        res = vector::InsertOp::create(b, loc, cv, res, ArrayRef<int64_t>{i});
+      }
+      pushV(res);
+    };
+    auto emitBitselect = [&]() {
+      Value c = popV(vb), v2 = popV(vb), v1 = popV(vb);
+      Value ones = arith::ConstantOp::create(
+          b, loc, DenseElementsAttr::get(vb, static_cast<int8_t>(-1)));
+      Value notC = arith::XOrIOp::create(b, loc, c, ones);
+      pushV(arith::OrIOp::create(b, loc, arith::AndIOp::create(b, loc, v1, c),
+                                 arith::AndIOp::create(b, loc, v2, notC)));
+    };
+
+    // Relaxed SIMD (0x1FD00..0x1FD13)
+    if ((ins.opcode & 0xFFFF00u) == op::PrefixFDRelaxed) {
+      uint8_t rsub = static_cast<uint8_t>(ins.opcode & 0xFFu);
+      switch (rsub) {
+      case 0x00: emitSwizzle(); return true;
+      case 0x01: emitTruncSatF32x4(true); return true;
+      case 0x02: emitTruncSatF32x4(false); return true;
+      case 0x03: emitTruncSatF64x2Zero(true); return true;
+      case 0x04: emitTruncSatF64x2Zero(false); return true;
+      case 0x05: { // f32x4.relaxed_madd: a * b + c
+        Value c = popV(v4f32), b2 = popV(v4f32), a = popV(v4f32);
+        pushV(arith::AddFOp::create(b, loc, arith::MulFOp::create(b, loc, a, b2), c));
+        return true;
+      }
+      case 0x06: { // f32x4.relaxed_nmadd: -(a * b) + c
+        Value c = popV(v4f32), b2 = popV(v4f32), a = popV(v4f32);
+        pushV(arith::SubFOp::create(b, loc, c, arith::MulFOp::create(b, loc, a, b2)));
+        return true;
+      }
+      case 0x07: { // f64x2.relaxed_madd
+        Value c = popV(v2f64), b2 = popV(v2f64), a = popV(v2f64);
+        pushV(arith::AddFOp::create(b, loc, arith::MulFOp::create(b, loc, a, b2), c));
+        return true;
+      }
+      case 0x08: { // f64x2.relaxed_nmadd
+        Value c = popV(v2f64), b2 = popV(v2f64), a = popV(v2f64);
+        pushV(arith::SubFOp::create(b, loc, c, arith::MulFOp::create(b, loc, a, b2)));
+        return true;
+      }
+      case 0x09: case 0x0A: case 0x0B: case 0x0C:
+        emitBitselect();
+        return true;
+      case 0x0D: { // f32x4.relaxed_min
+        Value r = popV(v4f32), l = popV(v4f32);
+        Value lt = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, l, r);
+        pushV(arith::SelectOp::create(b, loc, lt, l, r));
+        return true;
+      }
+      case 0x0E: { // f32x4.relaxed_max
+        Value r = popV(v4f32), l = popV(v4f32);
+        Value gt = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OGT, l, r);
+        pushV(arith::SelectOp::create(b, loc, gt, l, r));
+        return true;
+      }
+      case 0x0F: { // f64x2.relaxed_min
+        Value r = popV(v2f64), l = popV(v2f64);
+        Value lt = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, l, r);
+        pushV(arith::SelectOp::create(b, loc, lt, l, r));
+        return true;
+      }
+      case 0x10: { // f64x2.relaxed_max
+        Value r = popV(v2f64), l = popV(v2f64);
+        Value gt = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OGT, l, r);
+        pushV(arith::SelectOp::create(b, loc, gt, l, r));
+        return true;
+      }
+      case 0x11: emitQ15MulrSatS(); return true;
+      case 0x12: { // i16x8.relaxed_dot_i8x16_i7x16_s
+        auto v16i16 = VectorType::get({16}, b.getI16Type());
+        Value r = arith::ExtSIOp::create(b, loc, v16i16, popV(v16i8));
+        Value l = arith::ExtSIOp::create(b, loc, v16i16, popV(v16i8));
+        Value p = arith::MulIOp::create(b, loc, l, r);
+        SmallVector<int64_t> ev{0, 2, 4, 6, 8, 10, 12, 14}, od{1, 3, 5, 7, 9, 11, 13, 15};
+        pushV(arith::AddIOp::create(b, loc,
+                                    vector::ShuffleOp::create(b, loc, p, p, ev),
+                                    vector::ShuffleOp::create(b, loc, p, p, od)));
+        return true;
+      }
+      case 0x13: { // i32x4.relaxed_dot_i8x16_i7x16_add_s
+        auto v16i32 = VectorType::get({16}, b.getI32Type());
+        Value acc = popV(v4i32);
+        Value r = arith::ExtSIOp::create(b, loc, v16i32, popV(v16i8));
+        Value l = arith::ExtSIOp::create(b, loc, v16i32, popV(v16i8));
+        Value p = arith::MulIOp::create(b, loc, l, r);
+        Value s0 = vector::ShuffleOp::create(b, loc, p, p, ArrayRef<int64_t>{0, 4, 8, 12});
+        Value s1 = vector::ShuffleOp::create(b, loc, p, p, ArrayRef<int64_t>{1, 5, 9, 13});
+        Value s2 = vector::ShuffleOp::create(b, loc, p, p, ArrayRef<int64_t>{2, 6, 10, 14});
+        Value s3 = vector::ShuffleOp::create(b, loc, p, p, ArrayRef<int64_t>{3, 7, 11, 15});
+        Value sum = arith::AddIOp::create(
+            b, loc, arith::AddIOp::create(b, loc, s0, s1),
+            arith::AddIOp::create(b, loc, s2, s3));
+        pushV(arith::AddIOp::create(b, loc, sum, acc));
+        return true;
+      }
+      default:
+        return false;
+      }
+    }
+
+    // Fixed-width SIMD (0xFD00..0xFDFF)
+    uint8_t sub = static_cast<uint8_t>(ins.opcode & 0xFFu);
+    switch (sub) {
+    case 0x00: { // v128.load
+      Value addr = popVal(b.getI32Type(), loc);
+      pushVal(LoadOp::create(b, loc, vb, curMem, addr,
+                             b.getI32IntegerAttr(ins.memIdx()),
+                             b.getI64IntegerAttr(ins.imm),
+                             b.getI32IntegerAttr(128), b.getBoolAttr(false)));
+      return true;
+    }
+    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: {
+      // v128.load{8x8,16x4,32x2}_{s,u}
+      Value addr = popVal(b.getI32Type(), loc);
+      Value raw = LoadOp::create(b, loc, b.getI64Type(), curMem, addr,
+                                 b.getI32IntegerAttr(ins.memIdx()),
+                                 b.getI64IntegerAttr(ins.imm),
+                                 b.getI32IntegerAttr(64), b.getBoolAttr(false));
+      Value v1 = vector::BroadcastOp::create(b, loc, VectorType::get({1}, b.getI64Type()), raw);
+      bool isS = (sub & 1) == 1;
+      VectorType srcTy = (sub <= 2) ? VectorType::get({8}, b.getI8Type())
+                         : (sub <= 4) ? VectorType::get({4}, b.getI16Type())
+                                      : VectorType::get({2}, b.getI32Type());
+      VectorType dstTy = (sub <= 2) ? v8i16 : (sub <= 4) ? v4i32 : v2i64;
+      Value bits = vector::BitCastOp::create(b, loc, srcTy, v1);
+      pushV(isS ? Value(arith::ExtSIOp::create(b, loc, dstTy, bits))
+                : Value(arith::ExtUIOp::create(b, loc, dstTy, bits)));
+      return true;
+    }
+    case 0x07: case 0x08: case 0x09: case 0x0A: { // v128.load{8,16,32,64}_splat
+      Value addr = popVal(b.getI32Type(), loc);
+      int32_t w = sub == 7 ? 8 : sub == 8 ? 16 : sub == 9 ? 32 : 64;
+      VectorType ty = sub == 7 ? v16i8 : sub == 8 ? v8i16 : sub == 9 ? v4i32 : v2i64;
+      Value s = LoadOp::create(b, loc, ty.getElementType(), curMem, addr,
+                               b.getI32IntegerAttr(ins.memIdx()),
+                               b.getI64IntegerAttr(ins.imm),
+                               b.getI32IntegerAttr(w), b.getBoolAttr(false));
+      pushV(vector::BroadcastOp::create(b, loc, ty, s));
+      return true;
+    }
+    case 0x0B: { // v128.store
+      Value v = popVal(vb, loc);
+      Value addr = popVal(b.getI32Type(), loc);
+      curMem = StoreOp::create(b, loc, memTy, curMem, addr, v,
+                               b.getI32IntegerAttr(ins.memIdx()),
+                               b.getI64IntegerAttr(ins.imm),
+                               b.getI32IntegerAttr(128));
+      return true;
+    }
+    case 0x0C: { // v128.const
+      SmallVector<int8_t, 16> bytes;
+      if (static_cast<size_t>(ins.imm) < fn.v128Imms.size()) {
+        for (uint8_t x : fn.v128Imms[ins.imm])
+          bytes.push_back(static_cast<int8_t>(x));
+      } else {
+        bytes.assign(16, 0);
+      }
+      pushVal(arith::ConstantOp::create(
+          b, loc, DenseElementsAttr::get(vb, ArrayRef<int8_t>(bytes))));
+      return true;
+    }
+    case 0x0D: { // i8x16.shuffle
+      Value v2 = popV(v16i8), v1 = popV(v16i8);
+      SmallVector<int64_t, 16> mask;
+      if (static_cast<size_t>(ins.imm) < fn.v128Imms.size()) {
+        for (uint8_t x : fn.v128Imms[ins.imm])
+          mask.push_back(x & 31);
+      } else {
+        for (int64_t i = 0; i < 16; ++i) mask.push_back(i);
+      }
+      pushV(vector::ShuffleOp::create(b, loc, v1, v2, mask));
+      return true;
+    }
+    case 0x0E: emitSwizzle(); return true;
+    case 0x0F: { // i8x16.splat
+      Value s = arith::TruncIOp::create(b, loc, b.getI8Type(), popVal(b.getI32Type(), loc));
+      pushV(vector::BroadcastOp::create(b, loc, v16i8, s));
+      return true;
+    }
+    case 0x10: { // i16x8.splat
+      Value s = arith::TruncIOp::create(b, loc, b.getI16Type(), popVal(b.getI32Type(), loc));
+      pushV(vector::BroadcastOp::create(b, loc, v8i16, s));
+      return true;
+    }
+    case 0x11: { // i32x4.splat
+      pushV(vector::BroadcastOp::create(b, loc, v4i32, popVal(b.getI32Type(), loc)));
+      return true;
+    }
+    case 0x12: { // i64x2.splat
+      pushV(vector::BroadcastOp::create(b, loc, v2i64, popVal(b.getI64Type(), loc)));
+      return true;
+    }
+    case 0x13: { // f32x4.splat
+      pushV(vector::BroadcastOp::create(b, loc, v4f32, popVal(b.getF32Type(), loc)));
+      return true;
+    }
+    case 0x14: { // f64x2.splat
+      pushV(vector::BroadcastOp::create(b, loc, v2f64, popVal(b.getF64Type(), loc)));
+      return true;
+    }
+    case 0x15: case 0x16: { // i8x16.extract_lane_s/u
+      Value e = vector::ExtractOp::create(b, loc, popV(v16i8), ArrayRef<int64_t>{ins.imm & 15});
+      pushVal(sub == 0x15 ? Value(arith::ExtSIOp::create(b, loc, b.getI32Type(), e))
+                          : Value(arith::ExtUIOp::create(b, loc, b.getI32Type(), e)));
+      return true;
+    }
+    case 0x17: { // i8x16.replace_lane
+      Value s = arith::TruncIOp::create(b, loc, b.getI8Type(), popVal(b.getI32Type(), loc));
+      pushV(vector::InsertOp::create(b, loc, s, popV(v16i8), ArrayRef<int64_t>{ins.imm & 15}));
+      return true;
+    }
+    case 0x18: case 0x19: { // i16x8.extract_lane_s/u
+      Value e = vector::ExtractOp::create(b, loc, popV(v8i16), ArrayRef<int64_t>{ins.imm & 7});
+      pushVal(sub == 0x18 ? Value(arith::ExtSIOp::create(b, loc, b.getI32Type(), e))
+                          : Value(arith::ExtUIOp::create(b, loc, b.getI32Type(), e)));
+      return true;
+    }
+    case 0x1A: { // i16x8.replace_lane
+      Value s = arith::TruncIOp::create(b, loc, b.getI16Type(), popVal(b.getI32Type(), loc));
+      pushV(vector::InsertOp::create(b, loc, s, popV(v8i16), ArrayRef<int64_t>{ins.imm & 7}));
+      return true;
+    }
+    case 0x1B: { // i32x4.extract_lane
+      pushVal(vector::ExtractOp::create(b, loc, popV(v4i32), ArrayRef<int64_t>{ins.imm & 3}));
+      return true;
+    }
+    case 0x1C: { // i32x4.replace_lane
+      Value s = popVal(b.getI32Type(), loc);
+      pushV(vector::InsertOp::create(b, loc, s, popV(v4i32), ArrayRef<int64_t>{ins.imm & 3}));
+      return true;
+    }
+    case 0x1D: { // i64x2.extract_lane
+      pushVal(vector::ExtractOp::create(b, loc, popV(v2i64), ArrayRef<int64_t>{ins.imm & 1}));
+      return true;
+    }
+    case 0x1E: { // i64x2.replace_lane
+      Value s = popVal(b.getI64Type(), loc);
+      pushV(vector::InsertOp::create(b, loc, s, popV(v2i64), ArrayRef<int64_t>{ins.imm & 1}));
+      return true;
+    }
+    case 0x1F: { // f32x4.extract_lane
+      pushVal(vector::ExtractOp::create(b, loc, popV(v4f32), ArrayRef<int64_t>{ins.imm & 3}));
+      return true;
+    }
+    case 0x20: { // f32x4.replace_lane
+      Value s = popVal(b.getF32Type(), loc);
+      pushV(vector::InsertOp::create(b, loc, s, popV(v4f32), ArrayRef<int64_t>{ins.imm & 3}));
+      return true;
+    }
+    case 0x21: { // f64x2.extract_lane
+      pushVal(vector::ExtractOp::create(b, loc, popV(v2f64), ArrayRef<int64_t>{ins.imm & 1}));
+      return true;
+    }
+    case 0x22: { // f64x2.replace_lane
+      Value s = popVal(b.getF64Type(), loc);
+      pushV(vector::InsertOp::create(b, loc, s, popV(v2f64), ArrayRef<int64_t>{ins.imm & 1}));
+      return true;
+    }
+    // Integer comparisons: i8x16 (0x23..0x2C), i16x8 (0x2D..0x36), i32x4 (0x37..0x40)
+    case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
+    case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C:
+    case 0x2D: case 0x2E: case 0x2F: case 0x30: case 0x31:
+    case 0x32: case 0x33: case 0x34: case 0x35: case 0x36:
+    case 0x37: case 0x38: case 0x39: case 0x3A: case 0x3B:
+    case 0x3C: case 0x3D: case 0x3E: case 0x3F: case 0x40: {
+      static const arith::CmpIPredicate preds[10] = {
+          arith::CmpIPredicate::eq,  arith::CmpIPredicate::ne,
+          arith::CmpIPredicate::slt, arith::CmpIPredicate::ult,
+          arith::CmpIPredicate::sgt, arith::CmpIPredicate::ugt,
+          arith::CmpIPredicate::sle, arith::CmpIPredicate::ule,
+          arith::CmpIPredicate::sge, arith::CmpIPredicate::uge,
+      };
+      unsigned grp = (sub - 0x23) / 10;
+      unsigned rel = (sub - 0x23) % 10;
+      emitIntCmp(grp == 0 ? v16i8 : grp == 1 ? v8i16 : v4i32, preds[rel]);
+      return true;
+    }
+    // Float comparisons: f32x4 (0x41..0x46), f64x2 (0x47..0x4C)
+    case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46:
+    case 0x47: case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: {
+      static const arith::CmpFPredicate preds[6] = {
+          arith::CmpFPredicate::OEQ, arith::CmpFPredicate::UNE,
+          arith::CmpFPredicate::OLT, arith::CmpFPredicate::OGT,
+          arith::CmpFPredicate::OLE, arith::CmpFPredicate::OGE,
+      };
+      bool is64 = sub >= 0x47;
+      unsigned rel = (sub - 0x41) % 6;
+      emitFltCmp(is64 ? v2f64 : v4f32, is64 ? v2i64 : v4i32, preds[rel]);
+      return true;
+    }
+    // Bitwise
+    case 0x4D: { // v128.not
+      Value v = popV(vb);
+      Value ones = arith::ConstantOp::create(
+          b, loc, DenseElementsAttr::get(vb, static_cast<int8_t>(-1)));
+      pushV(arith::XOrIOp::create(b, loc, v, ones));
+      return true;
+    }
+    case 0x4E: { Value r = popV(vb), l = popV(vb); pushV(arith::AndIOp::create(b, loc, l, r)); return true; }
+    case 0x4F: { // v128.andnot
+      Value r = popV(vb), l = popV(vb);
+      Value ones = arith::ConstantOp::create(
+          b, loc, DenseElementsAttr::get(vb, static_cast<int8_t>(-1)));
+      pushV(arith::AndIOp::create(b, loc, l, arith::XOrIOp::create(b, loc, r, ones)));
+      return true;
+    }
+    case 0x50: { Value r = popV(vb), l = popV(vb); pushV(arith::OrIOp::create(b, loc, l, r)); return true; }
+    case 0x51: { Value r = popV(vb), l = popV(vb); pushV(arith::XOrIOp::create(b, loc, l, r)); return true; }
+    case 0x52: emitBitselect(); return true;
+    case 0x53: { // v128.any_true
+      Value v = popV(v2i64);
+      Value l0 = vector::ExtractOp::create(b, loc, v, ArrayRef<int64_t>{0});
+      Value l1 = vector::ExtractOp::create(b, loc, v, ArrayRef<int64_t>{1});
+      Value any = arith::CmpIOp::create(
+          b, loc, arith::CmpIPredicate::ne, arith::OrIOp::create(b, loc, l0, l1),
+          arith::ConstantOp::create(b, loc, b.getI64IntegerAttr(0)));
+      pushVal(arith::ExtUIOp::create(b, loc, b.getI32Type(), any));
+      return true;
+    }
+    case 0x54: case 0x55: case 0x56: case 0x57: { // v128.load{8,16,32,64}_lane
+      int32_t w = sub == 0x54 ? 8 : sub == 0x55 ? 16 : sub == 0x56 ? 32 : 64;
+      VectorType ty = sub == 0x54 ? v16i8 : sub == 0x55 ? v8i16 : sub == 0x56 ? v4i32 : v2i64;
+      int64_t lane = ins.laneIdx() & (ty.getNumElements() - 1);
+      Value v = popV(ty);
+      Value addr = popVal(b.getI32Type(), loc);
+      Value s = LoadOp::create(b, loc, ty.getElementType(), curMem, addr,
+                               b.getI32IntegerAttr(ins.memIdx()),
+                               b.getI64IntegerAttr(ins.imm),
+                               b.getI32IntegerAttr(w), b.getBoolAttr(false));
+      pushV(vector::InsertOp::create(b, loc, s, v, ArrayRef<int64_t>{lane}));
+      return true;
+    }
+    case 0x58: case 0x59: case 0x5A: case 0x5B: { // v128.store{8,16,32,64}_lane
+      int32_t w = sub == 0x58 ? 8 : sub == 0x59 ? 16 : sub == 0x5A ? 32 : 64;
+      VectorType ty = sub == 0x58 ? v16i8 : sub == 0x59 ? v8i16 : sub == 0x5A ? v4i32 : v2i64;
+      int64_t lane = ins.laneIdx() & (ty.getNumElements() - 1);
+      Value v = popV(ty);
+      Value addr = popVal(b.getI32Type(), loc);
+      Value s = vector::ExtractOp::create(b, loc, v, ArrayRef<int64_t>{lane});
+      curMem = StoreOp::create(b, loc, memTy, curMem, addr, s,
+                               b.getI32IntegerAttr(ins.memIdx()),
+                               b.getI64IntegerAttr(ins.imm),
+                               b.getI32IntegerAttr(w));
+      return true;
+    }
+    case 0x5C: { // v128.load32_zero
+      Value addr = popVal(b.getI32Type(), loc);
+      Value s = LoadOp::create(b, loc, b.getI32Type(), curMem, addr,
+                               b.getI32IntegerAttr(ins.memIdx()),
+                               b.getI64IntegerAttr(ins.imm),
+                               b.getI32IntegerAttr(32), b.getBoolAttr(false));
+      Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(v4i32));
+      pushV(vector::InsertOp::create(b, loc, s, z, ArrayRef<int64_t>{0}));
+      return true;
+    }
+    case 0x5D: { // v128.load64_zero
+      Value addr = popVal(b.getI32Type(), loc);
+      Value s = LoadOp::create(b, loc, b.getI64Type(), curMem, addr,
+                               b.getI32IntegerAttr(ins.memIdx()),
+                               b.getI64IntegerAttr(ins.imm),
+                               b.getI32IntegerAttr(64), b.getBoolAttr(false));
+      Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(v2i64));
+      pushV(vector::InsertOp::create(b, loc, s, z, ArrayRef<int64_t>{0}));
+      return true;
+    }
+    case 0x5E: { // f32x4.demote_f64x2_zero
+      Value v = popV(v2f64);
+      Value d = arith::TruncFOp::create(b, loc, VectorType::get({2}, b.getF32Type()), v);
+      Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(v4f32));
+      z = vector::InsertOp::create(b, loc, vector::ExtractOp::create(b, loc, d, ArrayRef<int64_t>{0}),
+                                   z, ArrayRef<int64_t>{0});
+      z = vector::InsertOp::create(b, loc, vector::ExtractOp::create(b, loc, d, ArrayRef<int64_t>{1}),
+                                   z, ArrayRef<int64_t>{1});
+      pushV(z);
+      return true;
+    }
+    case 0x5F: { // f64x2.promote_low_f32x4
+      Value v = popV(v4f32);
+      Value lo = vector::ShuffleOp::create(b, loc, v, v, ArrayRef<int64_t>{0, 1});
+      pushV(arith::ExtFOp::create(b, loc, v2f64, lo));
+      return true;
+    }
+    // i8x16 ops
+    case 0x60: pushV(math::AbsIOp::create(b, loc, popV(v16i8))); return true;
+    case 0x61: { Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(v16i8)); pushV(arith::SubIOp::create(b, loc, z, popV(v16i8))); return true; }
+    case 0x62: pushV(math::CtPopOp::create(b, loc, popV(v16i8))); return true;
+    case 0x63: emitAllTrue(v16i8, 16); return true;
+    case 0x64: emitBitmask(v16i8, 16); return true;
+    case 0x65: emitNarrow(v8i16, v16i8, true); return true;
+    case 0x66: emitNarrow(v8i16, v16i8, false); return true;
+    case 0x67: pushV(math::CeilOp::create(b, loc, popV(v4f32))); return true;
+    case 0x68: pushV(math::FloorOp::create(b, loc, popV(v4f32))); return true;
+    case 0x69: pushV(math::TruncOp::create(b, loc, popV(v4f32))); return true;
+    case 0x6A: pushV(math::RoundEvenOp::create(b, loc, popV(v4f32))); return true;
+    case 0x6B: emitShift(v16i8, 8, 0); return true;
+    case 0x6C: emitShift(v16i8, 8, 1); return true;
+    case 0x6D: emitShift(v16i8, 8, 2); return true;
+    case 0x6E: { Value r = popV(v16i8), l = popV(v16i8); pushV(arith::AddIOp::create(b, loc, l, r)); return true; }
+    case 0x6F: emitSatBin(v16i8, false, true); return true;
+    case 0x70: emitSatBin(v16i8, false, false); return true;
+    case 0x71: { Value r = popV(v16i8), l = popV(v16i8); pushV(arith::SubIOp::create(b, loc, l, r)); return true; }
+    case 0x72: emitSatBin(v16i8, true, true); return true;
+    case 0x73: emitSatBin(v16i8, true, false); return true;
+    case 0x74: pushV(math::CeilOp::create(b, loc, popV(v2f64))); return true;
+    case 0x75: pushV(math::FloorOp::create(b, loc, popV(v2f64))); return true;
+    case 0x76: { Value r = popV(v16i8), l = popV(v16i8); pushV(arith::MinSIOp::create(b, loc, l, r)); return true; }
+    case 0x77: { Value r = popV(v16i8), l = popV(v16i8); pushV(arith::MinUIOp::create(b, loc, l, r)); return true; }
+    case 0x78: { Value r = popV(v16i8), l = popV(v16i8); pushV(arith::MaxSIOp::create(b, loc, l, r)); return true; }
+    case 0x79: { Value r = popV(v16i8), l = popV(v16i8); pushV(arith::MaxUIOp::create(b, loc, l, r)); return true; }
+    case 0x7A: pushV(math::TruncOp::create(b, loc, popV(v2f64))); return true;
+    case 0x7B: emitAvgrU(v16i8); return true;
+    case 0x7C: emitExtAddPairwise(v16i8, v8i16, true); return true;
+    case 0x7D: emitExtAddPairwise(v16i8, v8i16, false); return true;
+    case 0x7E: emitExtAddPairwise(v8i16, v4i32, true); return true;
+    case 0x7F: emitExtAddPairwise(v8i16, v4i32, false); return true;
+    // i16x8 ops
+    case 0x80: pushV(math::AbsIOp::create(b, loc, popV(v8i16))); return true;
+    case 0x81: { Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(v8i16)); pushV(arith::SubIOp::create(b, loc, z, popV(v8i16))); return true; }
+    case 0x82: emitQ15MulrSatS(); return true;
+    case 0x83: emitAllTrue(v8i16, 8); return true;
+    case 0x84: emitBitmask(v8i16, 8); return true;
+    case 0x85: emitNarrow(v4i32, v8i16, true); return true;
+    case 0x86: emitNarrow(v4i32, v8i16, false); return true;
+    case 0x87: emitExtendHalf(v16i8, v8i16, false, true); return true;
+    case 0x88: emitExtendHalf(v16i8, v8i16, true, true); return true;
+    case 0x89: emitExtendHalf(v16i8, v8i16, false, false); return true;
+    case 0x8A: emitExtendHalf(v16i8, v8i16, true, false); return true;
+    case 0x8B: emitShift(v8i16, 16, 0); return true;
+    case 0x8C: emitShift(v8i16, 16, 1); return true;
+    case 0x8D: emitShift(v8i16, 16, 2); return true;
+    case 0x8E: { Value r = popV(v8i16), l = popV(v8i16); pushV(arith::AddIOp::create(b, loc, l, r)); return true; }
+    case 0x8F: emitSatBin(v8i16, false, true); return true;
+    case 0x90: emitSatBin(v8i16, false, false); return true;
+    case 0x91: { Value r = popV(v8i16), l = popV(v8i16); pushV(arith::SubIOp::create(b, loc, l, r)); return true; }
+    case 0x92: emitSatBin(v8i16, true, true); return true;
+    case 0x93: emitSatBin(v8i16, true, false); return true;
+    case 0x94: pushV(math::RoundEvenOp::create(b, loc, popV(v2f64))); return true;
+    case 0x95: { Value r = popV(v8i16), l = popV(v8i16); pushV(arith::MulIOp::create(b, loc, l, r)); return true; }
+    case 0x96: { Value r = popV(v8i16), l = popV(v8i16); pushV(arith::MinSIOp::create(b, loc, l, r)); return true; }
+    case 0x97: { Value r = popV(v8i16), l = popV(v8i16); pushV(arith::MinUIOp::create(b, loc, l, r)); return true; }
+    case 0x98: { Value r = popV(v8i16), l = popV(v8i16); pushV(arith::MaxSIOp::create(b, loc, l, r)); return true; }
+    case 0x99: { Value r = popV(v8i16), l = popV(v8i16); pushV(arith::MaxUIOp::create(b, loc, l, r)); return true; }
+    case 0x9B: emitAvgrU(v8i16); return true;
+    case 0x9C: emitExtMul(v16i8, v8i16, false, true); return true;
+    case 0x9D: emitExtMul(v16i8, v8i16, true, true); return true;
+    case 0x9E: emitExtMul(v16i8, v8i16, false, false); return true;
+    case 0x9F: emitExtMul(v16i8, v8i16, true, false); return true;
+    // i32x4 ops
+    case 0xA0: pushV(math::AbsIOp::create(b, loc, popV(v4i32))); return true;
+    case 0xA1: { Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(v4i32)); pushV(arith::SubIOp::create(b, loc, z, popV(v4i32))); return true; }
+    case 0xA3: emitAllTrue(v4i32, 4); return true;
+    case 0xA4: emitBitmask(v4i32, 4); return true;
+    case 0xA7: emitExtendHalf(v8i16, v4i32, false, true); return true;
+    case 0xA8: emitExtendHalf(v8i16, v4i32, true, true); return true;
+    case 0xA9: emitExtendHalf(v8i16, v4i32, false, false); return true;
+    case 0xAA: emitExtendHalf(v8i16, v4i32, true, false); return true;
+    case 0xAB: emitShift(v4i32, 32, 0); return true;
+    case 0xAC: emitShift(v4i32, 32, 1); return true;
+    case 0xAD: emitShift(v4i32, 32, 2); return true;
+    case 0xAE: { Value r = popV(v4i32), l = popV(v4i32); pushV(arith::AddIOp::create(b, loc, l, r)); return true; }
+    case 0xB1: { Value r = popV(v4i32), l = popV(v4i32); pushV(arith::SubIOp::create(b, loc, l, r)); return true; }
+    case 0xB5: { Value r = popV(v4i32), l = popV(v4i32); pushV(arith::MulIOp::create(b, loc, l, r)); return true; }
+    case 0xB6: { Value r = popV(v4i32), l = popV(v4i32); pushV(arith::MinSIOp::create(b, loc, l, r)); return true; }
+    case 0xB7: { Value r = popV(v4i32), l = popV(v4i32); pushV(arith::MinUIOp::create(b, loc, l, r)); return true; }
+    case 0xB8: { Value r = popV(v4i32), l = popV(v4i32); pushV(arith::MaxSIOp::create(b, loc, l, r)); return true; }
+    case 0xB9: { Value r = popV(v4i32), l = popV(v4i32); pushV(arith::MaxUIOp::create(b, loc, l, r)); return true; }
+    case 0xBA: { // i32x4.dot_i16x8_s
+      auto v8i32 = VectorType::get({8}, b.getI32Type());
+      Value r = arith::ExtSIOp::create(b, loc, v8i32, popV(v8i16));
+      Value l = arith::ExtSIOp::create(b, loc, v8i32, popV(v8i16));
+      Value p = arith::MulIOp::create(b, loc, l, r);
+      pushV(arith::AddIOp::create(b, loc,
+                                  vector::ShuffleOp::create(b, loc, p, p, ArrayRef<int64_t>{0, 2, 4, 6}),
+                                  vector::ShuffleOp::create(b, loc, p, p, ArrayRef<int64_t>{1, 3, 5, 7})));
+      return true;
+    }
+    case 0xBC: emitExtMul(v8i16, v4i32, false, true); return true;
+    case 0xBD: emitExtMul(v8i16, v4i32, true, true); return true;
+    case 0xBE: emitExtMul(v8i16, v4i32, false, false); return true;
+    case 0xBF: emitExtMul(v8i16, v4i32, true, false); return true;
+    // i64x2 ops
+    case 0xC0: pushV(math::AbsIOp::create(b, loc, popV(v2i64))); return true;
+    case 0xC1: { Value z = arith::ConstantOp::create(b, loc, b.getZeroAttr(v2i64)); pushV(arith::SubIOp::create(b, loc, z, popV(v2i64))); return true; }
+    case 0xC3: emitAllTrue(v2i64, 2); return true;
+    case 0xC4: emitBitmask(v2i64, 2); return true;
+    case 0xC7: emitExtendHalf(v4i32, v2i64, false, true); return true;
+    case 0xC8: emitExtendHalf(v4i32, v2i64, true, true); return true;
+    case 0xC9: emitExtendHalf(v4i32, v2i64, false, false); return true;
+    case 0xCA: emitExtendHalf(v4i32, v2i64, true, false); return true;
+    case 0xCB: emitShift(v2i64, 64, 0); return true;
+    case 0xCC: emitShift(v2i64, 64, 1); return true;
+    case 0xCD: emitShift(v2i64, 64, 2); return true;
+    case 0xCE: { Value r = popV(v2i64), l = popV(v2i64); pushV(arith::AddIOp::create(b, loc, l, r)); return true; }
+    case 0xD1: { Value r = popV(v2i64), l = popV(v2i64); pushV(arith::SubIOp::create(b, loc, l, r)); return true; }
+    case 0xD5: { Value r = popV(v2i64), l = popV(v2i64); pushV(arith::MulIOp::create(b, loc, l, r)); return true; }
+    case 0xD6: emitIntCmp(v2i64, arith::CmpIPredicate::eq); return true;
+    case 0xD7: emitIntCmp(v2i64, arith::CmpIPredicate::ne); return true;
+    case 0xD8: emitIntCmp(v2i64, arith::CmpIPredicate::slt); return true;
+    case 0xD9: emitIntCmp(v2i64, arith::CmpIPredicate::sgt); return true;
+    case 0xDA: emitIntCmp(v2i64, arith::CmpIPredicate::sle); return true;
+    case 0xDB: emitIntCmp(v2i64, arith::CmpIPredicate::sge); return true;
+    case 0xDC: emitExtMul(v4i32, v2i64, false, true); return true;
+    case 0xDD: emitExtMul(v4i32, v2i64, true, true); return true;
+    case 0xDE: emitExtMul(v4i32, v2i64, false, false); return true;
+    case 0xDF: emitExtMul(v4i32, v2i64, true, false); return true;
+    // f32x4 ops
+    case 0xE0: pushV(math::AbsFOp::create(b, loc, popV(v4f32))); return true;
+    case 0xE1: pushV(arith::NegFOp::create(b, loc, popV(v4f32))); return true;
+    case 0xE3: pushV(math::SqrtOp::create(b, loc, popV(v4f32))); return true;
+    case 0xE4: { Value r = popV(v4f32), l = popV(v4f32); pushV(arith::AddFOp::create(b, loc, l, r)); return true; }
+    case 0xE5: { Value r = popV(v4f32), l = popV(v4f32); pushV(arith::SubFOp::create(b, loc, l, r)); return true; }
+    case 0xE6: { Value r = popV(v4f32), l = popV(v4f32); pushV(arith::MulFOp::create(b, loc, l, r)); return true; }
+    case 0xE7: { Value r = popV(v4f32), l = popV(v4f32); pushV(arith::DivFOp::create(b, loc, l, r)); return true; }
+    case 0xE8: { Value r = popV(v4f32), l = popV(v4f32); pushV(arith::MinimumFOp::create(b, loc, l, r)); return true; }
+    case 0xE9: { Value r = popV(v4f32), l = popV(v4f32); pushV(arith::MaximumFOp::create(b, loc, l, r)); return true; }
+    case 0xEA: { Value r = popV(v4f32), l = popV(v4f32); Value c = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, r, l); pushV(arith::SelectOp::create(b, loc, c, r, l)); return true; }
+    case 0xEB: { Value r = popV(v4f32), l = popV(v4f32); Value c = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, l, r); pushV(arith::SelectOp::create(b, loc, c, r, l)); return true; }
+    // f64x2 ops
+    case 0xEC: pushV(math::AbsFOp::create(b, loc, popV(v2f64))); return true;
+    case 0xED: pushV(arith::NegFOp::create(b, loc, popV(v2f64))); return true;
+    case 0xEF: pushV(math::SqrtOp::create(b, loc, popV(v2f64))); return true;
+    case 0xF0: { Value r = popV(v2f64), l = popV(v2f64); pushV(arith::AddFOp::create(b, loc, l, r)); return true; }
+    case 0xF1: { Value r = popV(v2f64), l = popV(v2f64); pushV(arith::SubFOp::create(b, loc, l, r)); return true; }
+    case 0xF2: { Value r = popV(v2f64), l = popV(v2f64); pushV(arith::MulFOp::create(b, loc, l, r)); return true; }
+    case 0xF3: { Value r = popV(v2f64), l = popV(v2f64); pushV(arith::DivFOp::create(b, loc, l, r)); return true; }
+    case 0xF4: { Value r = popV(v2f64), l = popV(v2f64); pushV(arith::MinimumFOp::create(b, loc, l, r)); return true; }
+    case 0xF5: { Value r = popV(v2f64), l = popV(v2f64); pushV(arith::MaximumFOp::create(b, loc, l, r)); return true; }
+    case 0xF6: { Value r = popV(v2f64), l = popV(v2f64); Value c = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, r, l); pushV(arith::SelectOp::create(b, loc, c, r, l)); return true; }
+    case 0xF7: { Value r = popV(v2f64), l = popV(v2f64); Value c = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, l, r); pushV(arith::SelectOp::create(b, loc, c, r, l)); return true; }
+    // Float/Int SIMD conversions
+    case 0xF8: emitTruncSatF32x4(true); return true;
+    case 0xF9: emitTruncSatF32x4(false); return true;
+    case 0xFA: pushV(arith::SIToFPOp::create(b, loc, v4f32, popV(v4i32))); return true;
+    case 0xFB: pushV(arith::UIToFPOp::create(b, loc, v4f32, popV(v4i32))); return true;
+    case 0xFC: emitTruncSatF64x2Zero(true); return true;
+    case 0xFD: emitTruncSatF64x2Zero(false); return true;
+    case 0xFE: {
+      Value v = popV(v4i32);
+      Value lo = vector::ShuffleOp::create(b, loc, v, v, ArrayRef<int64_t>{0, 1});
+      pushV(arith::SIToFPOp::create(b, loc, v2f64, lo));
+      return true;
+    }
+    case 0xFF: {
+      Value v = popV(v4i32);
+      Value lo = vector::ShuffleOp::create(b, loc, v, v, ArrayRef<int64_t>{0, 1});
+      pushV(arith::UIToFPOp::create(b, loc, v2f64, lo));
+      return true;
+    }
+    default:
+      return false;
+    }
+  }
+
   llvm::Error lift() {
     Location fLoc = NameLoc::get(b.getStringAttr(llvm::formatv("0x{0:x}", fn.fileOffset).str()));
     Block *entry = funcOp.addEntryBlock();
@@ -271,14 +1146,16 @@ struct FuncLifter {
       bool unreach = frames.back().unreachable;
 
       // Control structure opcodes must always be processed to keep frame balance.
-      if (ins.opcode == op::Block || ins.opcode == op::Loop || ins.opcode == op::If) {
+      if (ins.opcode == op::Block || ins.opcode == op::Loop ||
+          ins.opcode == op::If || ins.opcode == op::Try ||
+          ins.opcode == op::TryTable) {
         SmallVector<Type> pTys, rTys;
         decodeBlockType(ins.imm, pTys, rTys);
 
         ControlFrame cf;
-        cf.kind = ins.opcode == op::Block ? FrameKind::Block
-                  : ins.opcode == op::Loop ? FrameKind::Loop
-                                           : FrameKind::If;
+        cf.kind = ins.opcode == op::Loop ? FrameKind::Loop
+                  : ins.opcode == op::If ? FrameKind::If
+                                         : FrameKind::Block;
         cf.paramTypes = pTys;
         cf.resultTypes = rTys;
 
@@ -300,7 +1177,8 @@ struct FuncLifter {
           continue;
         }
 
-        if (ins.opcode == op::Block) {
+        if (ins.opcode == op::Block || ins.opcode == op::Try ||
+            ins.opcode == op::TryTable) {
           cf.branchBlock = cf.exitBlock;
           for (Value v : params) pushVal(v);
         } else if (ins.opcode == op::Loop) {
@@ -356,7 +1234,32 @@ struct FuncLifter {
         continue;
       }
 
-      if (ins.opcode == op::End) {
+      if (ins.opcode == op::Catch || ins.opcode == op::CatchAll) {
+        if (frames.size() <= 1)
+          return llvm::createStringError(llvm::inconvertibleErrorCode(), "unmatched catch");
+        ControlFrame &cf = frames.back();
+        if (!cf.unreachable) {
+          auto res = popN(cf.resultTypes, loc);
+          cf::BranchOp::create(b, loc, cf.exitBlock, packStateArgs(res));
+          cf.branchReachable = true;
+        }
+        stack.truncate(cf.stackHeight);
+        // Catch body: start an unreachable handler block so SSA stays valid.
+        Block *catchBlk = new Block();
+        funcOp.getBody().push_back(catchBlk);
+        populateStateBlockArgs(catchBlk, {}, loc);
+        b.setInsertionPointToStart(catchBlk);
+        (void)unpackStateArgs(catchBlk);
+        if (ins.opcode == op::Catch) {
+          if (const FuncType *tft = tagFuncType(static_cast<uint32_t>(ins.imm)))
+            for (ValType pt : tft->params)
+              pushVal(zeroValue(b, loc, toMLIRType(b, pt)));
+        }
+        cf.unreachable = false;
+        continue;
+      }
+
+      if (ins.opcode == op::End || ins.opcode == op::Delegate) {
         if (frames.empty())
           return llvm::createStringError(llvm::inconvertibleErrorCode(), "unmatched end");
         SmallVector<Value> fallthroughRes;
@@ -419,6 +1322,81 @@ struct FuncLifter {
         TrapOp::create(b, loc);
         frames.back().unreachable = true;
         break;
+      case op::Throw: {
+        uint32_t tagIdx = static_cast<uint32_t>(ins.imm);
+        SmallVector<Type> pTys;
+        if (const FuncType *tft = tagFuncType(tagIdx))
+          for (ValType p : tft->params)
+            pTys.push_back(toMLIRType(b, p));
+        auto args = popN(pTys, loc);
+        ThrowOp::create(b, loc, curMem, b.getI32IntegerAttr(tagIdx), args);
+        frames.back().unreachable = true;
+        break;
+      }
+      case op::ThrowRef: {
+        Value exn = popVal(ExternRefType::get(b.getContext()), loc);
+        ThrowOp::create(b, loc, curMem, b.getI32IntegerAttr(-1), ValueRange{exn});
+        frames.back().unreachable = true;
+        break;
+      }
+      case op::Rethrow:
+        RethrowOp::create(b, loc, curMem, b.getI32IntegerAttr(static_cast<int32_t>(ins.imm)));
+        frames.back().unreachable = true;
+        break;
+      case op::BrOnNull:
+      case op::BrOnNonNull: {
+        Value ref = popAny(loc);
+        Value isNull = RefIsNullOp::create(b, loc, b.getI32Type(), ref);
+        Value zero = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(0));
+        Value cond = arith::CmpIOp::create(
+            b, loc,
+            ins.opcode == op::BrOnNull ? arith::CmpIPredicate::ne
+                                       : arith::CmpIPredicate::eq,
+            isNull, zero);
+        ControlFrame &tf = targetFrame(static_cast<uint32_t>(ins.imm));
+        if (ins.opcode == op::BrOnNonNull)
+          pushVal(ref);
+        auto vals = peekN(branchArity(tf), loc);
+        if (ins.opcode == op::BrOnNonNull && !stack.empty())
+          stack.pop_back();
+        Block *cont = new Block();
+        funcOp.getBody().push_back(cont);
+        cf::CondBranchOp::create(b, loc, cond, tf.branchBlock, packStateArgs(vals),
+                                 cont, ValueRange{});
+        if (tf.kind != FrameKind::Loop)
+          tf.branchReachable = true;
+        b.setInsertionPointToStart(cont);
+        if (ins.opcode == op::BrOnNull)
+          pushVal(ref);
+        break;
+      }
+      case op::CallRef:
+      case op::ReturnCallRef: {
+        uint32_t tidx = static_cast<uint32_t>(ins.imm);
+        if (tidx >= mod.types.size())
+          return llvm::createStringError(llvm::inconvertibleErrorCode(), "invalid call_ref type");
+        const FuncType &cft = mod.types[tidx];
+        (void)popVal(FuncRefType::get(b.getContext()), loc);
+        SmallVector<Type> pTys, rTys;
+        for (ValType p : cft.params) pTys.push_back(toMLIRType(b, p));
+        for (ValType r : cft.results) rTys.push_back(toMLIRType(b, r));
+        auto args = popN(pTys, loc);
+        Value zeroIdx = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(0));
+        auto call = kraftwerk::wasmir::CallIndirectOp::create(
+            b, loc, memTy, rTys, curMem, zeroIdx,
+            b.getI32IntegerAttr(tidx), b.getI32IntegerAttr(0), args);
+        curMem = call.getNewMem();
+        if (ins.opcode == op::ReturnCallRef) {
+          ControlFrame &rf = frames.front();
+          SmallVector<Value> rvals(call.getResults().begin(), call.getResults().end());
+          cf::BranchOp::create(b, loc, rf.exitBlock, packStateArgs(rvals));
+          rf.branchReachable = true;
+          frames.back().unreachable = true;
+        } else {
+          for (Value r : call.getResults()) pushVal(r);
+        }
+        break;
+      }
       case op::Br: {
         ControlFrame &tf = targetFrame(static_cast<uint32_t>(ins.imm));
         auto vals = popN(branchArity(tf), loc);
@@ -605,6 +1583,17 @@ struct FuncLifter {
         pushVal(RefIsNullOp::create(b, loc, b.getI32Type(), v));
         break;
       }
+      case op::RefEq: {
+        Value r = popAny(loc);
+        Value l = popVal(r.getType(), loc);
+        pushVal(RefEqOp::create(b, loc, b.getI32Type(), l, r));
+        break;
+      }
+      case op::RefAsNonNull: {
+        Value v = popAny(loc);
+        pushVal(v);
+        break;
+      }
 
       // Loads
       case op::I32Load: case op::I64Load: case op::F32Load: case op::F64Load:
@@ -692,6 +1681,63 @@ struct FuncLifter {
         Value dst = popVal(b.getI32Type(), loc);
         curMem = MemoryFillOp::create(b, loc, memTy, curMem, dst, val, len,
                                       b.getI32IntegerAttr(ins.imm));
+        break;
+      }
+      case op::MemoryInit: {
+        Value len = popVal(b.getI32Type(), loc);
+        Value src = popVal(b.getI32Type(), loc);
+        Value dst = popVal(b.getI32Type(), loc);
+        curMem = MemoryInitOp::create(b, loc, memTy, curMem, dst, src, len,
+                                      b.getI32IntegerAttr(ins.imm),
+                                      b.getI32IntegerAttr(ins.imm2));
+        break;
+      }
+      case op::DataDrop:
+        curMem = DataDropOp::create(b, loc, memTy, curMem,
+                                    b.getI32IntegerAttr(ins.imm));
+        break;
+      case op::TableInit: {
+        Value len = popVal(b.getI32Type(), loc);
+        Value src = popVal(b.getI32Type(), loc);
+        Value dst = popVal(b.getI32Type(), loc);
+        curMem = TableInitOp::create(b, loc, memTy, curMem, dst, src, len,
+                                     b.getI32IntegerAttr(ins.imm),
+                                     b.getI32IntegerAttr(ins.imm2));
+        break;
+      }
+      case op::ElemDrop:
+        curMem = ElemDropOp::create(b, loc, memTy, curMem,
+                                    b.getI32IntegerAttr(ins.imm));
+        break;
+      case op::TableCopy: {
+        Value len = popVal(b.getI32Type(), loc);
+        Value src = popVal(b.getI32Type(), loc);
+        Value dst = popVal(b.getI32Type(), loc);
+        curMem = TableCopyOp::create(b, loc, memTy, curMem, dst, src, len,
+                                     b.getI32IntegerAttr(ins.imm),
+                                     b.getI32IntegerAttr(ins.imm2));
+        break;
+      }
+      case op::TableGrow: {
+        Value delta = popVal(b.getI32Type(), loc);
+        Value initVal = popAny(loc);
+        auto tg = TableGrowOp::create(b, loc, b.getI32Type(), memTy, curMem,
+                                      initVal, delta,
+                                      b.getI32IntegerAttr(ins.imm));
+        curMem = tg.getNewMem();
+        pushVal(tg.getOldSize());
+        break;
+      }
+      case op::TableSize:
+        pushVal(TableSizeOp::create(b, loc, b.getI32Type(), curMem,
+                                    b.getI32IntegerAttr(ins.imm)));
+        break;
+      case op::TableFill: {
+        Value len = popVal(b.getI32Type(), loc);
+        Value val = popAny(loc);
+        Value dst = popVal(b.getI32Type(), loc);
+        curMem = TableFillOp::create(b, loc, memTy, curMem, dst, val, len,
+                                     b.getI32IntegerAttr(ins.imm));
         break;
       }
 
@@ -1051,83 +2097,15 @@ struct FuncLifter {
         pushVal(arith::BitcastOp::create(b, loc, b.getF64Type(), popVal(b.getI64Type(), loc)));
         break;
 
-      // Common SIMD ops
-      case op::V128Load: {
-        Value addr = popVal(b.getI32Type(), loc);
-        Type vty = VectorType::get({16}, b.getI8Type());
-        pushVal(LoadOp::create(b, loc, vty, curMem, addr,
-                               b.getI32IntegerAttr(ins.memIdx()),
-                               b.getI64IntegerAttr(ins.imm),
-                               b.getI32IntegerAttr(128), b.getBoolAttr(false)));
-        break;
-      }
-      case op::V128Store: {
-        Type vty = VectorType::get({16}, b.getI8Type());
-        Value v = popVal(vty, loc);
-        Value addr = popVal(b.getI32Type(), loc);
-        curMem = StoreOp::create(b, loc, memTy, curMem, addr, v,
-                                 b.getI32IntegerAttr(ins.memIdx()),
-                                 b.getI64IntegerAttr(ins.imm),
-                                 b.getI32IntegerAttr(128));
-        break;
-      }
-      case op::V128Const: {
-        auto vty = VectorType::get({16}, b.getI8Type());
-        SmallVector<int8_t, 16> bytes;
-        if (static_cast<size_t>(ins.imm) < fn.v128Imms.size()) {
-          for (uint8_t x : fn.v128Imms[ins.imm])
-            bytes.push_back(static_cast<int8_t>(x));
-        } else {
-          bytes.assign(16, 0);
-        }
-        pushVal(arith::ConstantOp::create(
-            b, loc, DenseElementsAttr::get(vty, ArrayRef<int8_t>(bytes))));
-        break;
-      }
-      case op::I32x4Splat: {
-        Value s = popVal(b.getI32Type(), loc);
-        auto v4 = VectorType::get({4}, b.getI32Type());
-        Value sp = vector::BroadcastOp::create(b, loc, v4, s);
-        pushVal(castVec(sp, VectorType::get({16}, b.getI8Type()), loc));
-        break;
-      }
-      case op::I32x4Add: case op::I32x4Sub: case op::I32x4Mul: {
-        auto vb = VectorType::get({16}, b.getI8Type());
-        auto v4 = VectorType::get({4}, b.getI32Type());
-        Value r = castVec(popVal(vb, loc), v4, loc);
-        Value l = castVec(popVal(vb, loc), v4, loc);
-        Value res = ins.opcode == op::I32x4Add ? Value(arith::AddIOp::create(b, loc, l, r))
-                    : ins.opcode == op::I32x4Sub ? Value(arith::SubIOp::create(b, loc, l, r))
-                                                 : Value(arith::MulIOp::create(b, loc, l, r));
-        pushVal(castVec(res, vb, loc));
-        break;
-      }
-      case op::V128And: case op::V128Or: case op::V128Xor: {
-        auto vb = VectorType::get({16}, b.getI8Type());
-        Value r = popVal(vb, loc), l = popVal(vb, loc);
-        Value res = ins.opcode == op::V128And ? Value(arith::AndIOp::create(b, loc, l, r))
-                    : ins.opcode == op::V128Or ? Value(arith::OrIOp::create(b, loc, l, r))
-                                               : Value(arith::XOrIOp::create(b, loc, l, r));
-        pushVal(res);
-        break;
-      }
-      case 0xFD1B: { // i32x4.extract_lane
-        auto vb = VectorType::get({16}, b.getI8Type());
-        auto v4 = VectorType::get({4}, b.getI32Type());
-        Value v = castVec(popVal(vb, loc), v4, loc);
-        pushVal(vector::ExtractOp::create(b, loc, v, ArrayRef<int64_t>{ins.imm & 3}));
-        break;
-      }
-      case 0xFD1C: { // i32x4.replace_lane
-        auto vb = VectorType::get({16}, b.getI8Type());
-        auto v4 = VectorType::get({4}, b.getI32Type());
-        Value s = popVal(b.getI32Type(), loc);
-        Value v = castVec(popVal(vb, loc), v4, loc);
-        Value r = vector::InsertOp::create(b, loc, s, v, ArrayRef<int64_t>{ins.imm & 3});
-        pushVal(castVec(r, vb, loc));
-        break;
-      }
       default:
+        if ((ins.opcode & 0xFF00u) == op::PrefixFD ||
+            (ins.opcode & 0xFFFF00u) == op::PrefixFDRelaxed) {
+          if (liftSimd(ins, loc))
+            break;
+        } else if ((ins.opcode & 0xFF00u) == op::PrefixFE) {
+          if (liftAtomic(ins, loc))
+            break;
+        }
         return llvm::createStringError(
             llvm::inconvertibleErrorCode(),
             llvm::formatv("unsupported opcode 0x{0:x} during lifting at 0x{1:x}",

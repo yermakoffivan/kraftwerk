@@ -12,7 +12,7 @@
 using namespace kraftwerk::wasm;
 using llvm::formatv;
 
-llvm::StringRef kraftwerk::wasm::opcodeName(uint16_t opcode) {
+llvm::StringRef kraftwerk::wasm::opcodeName(uint32_t opcode) {
   switch (opcode) {
   case 0x00: return "unreachable";
   case 0x01: return "nop";
@@ -20,6 +20,11 @@ llvm::StringRef kraftwerk::wasm::opcodeName(uint16_t opcode) {
   case 0x03: return "loop";
   case 0x04: return "if";
   case 0x05: return "else";
+  case 0x06: return "try";
+  case 0x07: return "catch";
+  case 0x08: return "throw";
+  case 0x09: return "rethrow";
+  case 0x0A: return "throw_ref";
   case 0x0B: return "end";
   case 0x0C: return "br";
   case 0x0D: return "br_if";
@@ -29,9 +34,14 @@ llvm::StringRef kraftwerk::wasm::opcodeName(uint16_t opcode) {
   case 0x11: return "call_indirect";
   case 0x12: return "return_call";
   case 0x13: return "return_call_indirect";
+  case 0x14: return "call_ref";
+  case 0x15: return "return_call_ref";
+  case 0x18: return "delegate";
+  case 0x19: return "catch_all";
   case 0x1A: return "drop";
   case 0x1B: return "select";
   case 0x1C: return "select";
+  case 0x1F: return "try_table";
   case 0x20: return "local.get";
   case 0x21: return "local.set";
   case 0x22: return "local.tee";
@@ -199,6 +209,43 @@ llvm::StringRef kraftwerk::wasm::opcodeName(uint16_t opcode) {
   case 0xD0: return "ref.null";
   case 0xD1: return "ref.is_null";
   case 0xD2: return "ref.func";
+  case 0xD3: return "ref.eq";
+  case 0xD4: return "ref.as_non_null";
+  case 0xD5: return "br_on_null";
+  case 0xD6: return "br_on_non_null";
+  // 0xFB WasmGC
+  case 0xFB00: return "struct.new";
+  case 0xFB01: return "struct.new_default";
+  case 0xFB02: return "struct.get";
+  case 0xFB03: return "struct.get_s";
+  case 0xFB04: return "struct.get_u";
+  case 0xFB05: return "struct.set";
+  case 0xFB06: return "array.new";
+  case 0xFB07: return "array.new_default";
+  case 0xFB08: return "array.new_fixed";
+  case 0xFB09: return "array.new_data";
+  case 0xFB0A: return "array.new_elem";
+  case 0xFB0B: return "array.get";
+  case 0xFB0C: return "array.get_s";
+  case 0xFB0D: return "array.get_u";
+  case 0xFB0E: return "array.set";
+  case 0xFB0F: return "array.len";
+  case 0xFB10: return "array.fill";
+  case 0xFB11: return "array.copy";
+  case 0xFB12: return "array.init_data";
+  case 0xFB13: return "array.init_elem";
+  case 0xFB14: return "ref.test";
+  case 0xFB15: return "ref.test";
+  case 0xFB16: return "ref.cast";
+  case 0xFB17: return "ref.cast";
+  case 0xFB18: return "br_on_cast";
+  case 0xFB19: return "br_on_cast_fail";
+  case 0xFB1A: return "any.convert_extern";
+  case 0xFB1B: return "extern.convert_any";
+  case 0xFB1C: return "ref.i31";
+  case 0xFB1D: return "i31.get_s";
+  case 0xFB1E: return "i31.get_u";
+  // 0xFC saturating truncs, bulk memory & table ops
   case 0xFC00: return "i32.trunc_sat_f32_s";
   case 0xFC01: return "i32.trunc_sat_f32_u";
   case 0xFC02: return "i32.trunc_sat_f64_s";
@@ -217,7 +264,7 @@ llvm::StringRef kraftwerk::wasm::opcodeName(uint16_t opcode) {
   case 0xFC0F: return "table.grow";
   case 0xFC10: return "table.size";
   case 0xFC11: return "table.fill";
-  // Common SIMD names
+  // 0xFD Fixed-Width SIMD (complete W3C WebAssembly 2.0 spec)
   case 0xFD00: return "v128.load";
   case 0xFD01: return "v128.load8x8_s";
   case 0xFD02: return "v128.load8x8_u";
@@ -253,6 +300,48 @@ llvm::StringRef kraftwerk::wasm::opcodeName(uint16_t opcode) {
   case 0xFD20: return "f32x4.replace_lane";
   case 0xFD21: return "f64x2.extract_lane";
   case 0xFD22: return "f64x2.replace_lane";
+  case 0xFD23: return "i8x16.eq";
+  case 0xFD24: return "i8x16.ne";
+  case 0xFD25: return "i8x16.lt_s";
+  case 0xFD26: return "i8x16.lt_u";
+  case 0xFD27: return "i8x16.gt_s";
+  case 0xFD28: return "i8x16.gt_u";
+  case 0xFD29: return "i8x16.le_s";
+  case 0xFD2A: return "i8x16.le_u";
+  case 0xFD2B: return "i8x16.ge_s";
+  case 0xFD2C: return "i8x16.ge_u";
+  case 0xFD2D: return "i16x8.eq";
+  case 0xFD2E: return "i16x8.ne";
+  case 0xFD2F: return "i16x8.lt_s";
+  case 0xFD30: return "i16x8.lt_u";
+  case 0xFD31: return "i16x8.gt_s";
+  case 0xFD32: return "i16x8.gt_u";
+  case 0xFD33: return "i16x8.le_s";
+  case 0xFD34: return "i16x8.le_u";
+  case 0xFD35: return "i16x8.ge_s";
+  case 0xFD36: return "i16x8.ge_u";
+  case 0xFD37: return "i32x4.eq";
+  case 0xFD38: return "i32x4.ne";
+  case 0xFD39: return "i32x4.lt_s";
+  case 0xFD3A: return "i32x4.lt_u";
+  case 0xFD3B: return "i32x4.gt_s";
+  case 0xFD3C: return "i32x4.gt_u";
+  case 0xFD3D: return "i32x4.le_s";
+  case 0xFD3E: return "i32x4.le_u";
+  case 0xFD3F: return "i32x4.ge_s";
+  case 0xFD40: return "i32x4.ge_u";
+  case 0xFD41: return "f32x4.eq";
+  case 0xFD42: return "f32x4.ne";
+  case 0xFD43: return "f32x4.lt";
+  case 0xFD44: return "f32x4.gt";
+  case 0xFD45: return "f32x4.le";
+  case 0xFD46: return "f32x4.ge";
+  case 0xFD47: return "f64x2.eq";
+  case 0xFD48: return "f64x2.ne";
+  case 0xFD49: return "f64x2.lt";
+  case 0xFD4A: return "f64x2.gt";
+  case 0xFD4B: return "f64x2.le";
+  case 0xFD4C: return "f64x2.ge";
   case 0xFD4D: return "v128.not";
   case 0xFD4E: return "v128.and";
   case 0xFD4F: return "v128.andnot";
@@ -260,25 +349,247 @@ llvm::StringRef kraftwerk::wasm::opcodeName(uint16_t opcode) {
   case 0xFD51: return "v128.xor";
   case 0xFD52: return "v128.bitselect";
   case 0xFD53: return "v128.any_true";
+  case 0xFD54: return "v128.load8_lane";
+  case 0xFD55: return "v128.load16_lane";
+  case 0xFD56: return "v128.load32_lane";
+  case 0xFD57: return "v128.load64_lane";
+  case 0xFD58: return "v128.store8_lane";
+  case 0xFD59: return "v128.store16_lane";
+  case 0xFD5A: return "v128.store32_lane";
+  case 0xFD5B: return "v128.store64_lane";
+  case 0xFD5C: return "v128.load32_zero";
+  case 0xFD5D: return "v128.load64_zero";
+  case 0xFD5E: return "f32x4.demote_f64x2_zero";
+  case 0xFD5F: return "f64x2.promote_low_f32x4";
+  case 0xFD60: return "i8x16.abs";
+  case 0xFD61: return "i8x16.neg";
+  case 0xFD62: return "i8x16.popcnt";
+  case 0xFD63: return "i8x16.all_true";
+  case 0xFD64: return "i8x16.bitmask";
+  case 0xFD65: return "i8x16.narrow_i16x8_s";
+  case 0xFD66: return "i8x16.narrow_i16x8_u";
+  case 0xFD67: return "f32x4.ceil";
+  case 0xFD68: return "f32x4.floor";
+  case 0xFD69: return "f32x4.trunc";
+  case 0xFD6A: return "f32x4.nearest";
+  case 0xFD6B: return "i8x16.shl";
+  case 0xFD6C: return "i8x16.shr_s";
+  case 0xFD6D: return "i8x16.shr_u";
   case 0xFD6E: return "i8x16.add";
+  case 0xFD6F: return "i8x16.add_sat_s";
+  case 0xFD70: return "i8x16.add_sat_u";
   case 0xFD71: return "i8x16.sub";
+  case 0xFD72: return "i8x16.sub_sat_s";
+  case 0xFD73: return "i8x16.sub_sat_u";
+  case 0xFD74: return "f64x2.ceil";
+  case 0xFD75: return "f64x2.floor";
+  case 0xFD76: return "i8x16.min_s";
+  case 0xFD77: return "i8x16.min_u";
+  case 0xFD78: return "i8x16.max_s";
+  case 0xFD79: return "i8x16.max_u";
+  case 0xFD7A: return "f64x2.trunc";
+  case 0xFD7B: return "i8x16.avgr_u";
+  case 0xFD7C: return "i16x8.extadd_pairwise_i8x16_s";
+  case 0xFD7D: return "i16x8.extadd_pairwise_i8x16_u";
+  case 0xFD7E: return "i32x4.extadd_pairwise_i16x8_s";
+  case 0xFD7F: return "i32x4.extadd_pairwise_i16x8_u";
+  case 0xFD80: return "i16x8.abs";
+  case 0xFD81: return "i16x8.neg";
+  case 0xFD82: return "i16x8.q15mulr_sat_s";
+  case 0xFD83: return "i16x8.all_true";
+  case 0xFD84: return "i16x8.bitmask";
+  case 0xFD85: return "i16x8.narrow_i32x4_s";
+  case 0xFD86: return "i16x8.narrow_i32x4_u";
+  case 0xFD87: return "i16x8.extend_low_i8x16_s";
+  case 0xFD88: return "i16x8.extend_high_i8x16_s";
+  case 0xFD89: return "i16x8.extend_low_i8x16_u";
+  case 0xFD8A: return "i16x8.extend_high_i8x16_u";
+  case 0xFD8B: return "i16x8.shl";
+  case 0xFD8C: return "i16x8.shr_s";
+  case 0xFD8D: return "i16x8.shr_u";
   case 0xFD8E: return "i16x8.add";
+  case 0xFD8F: return "i16x8.add_sat_s";
+  case 0xFD90: return "i16x8.add_sat_u";
   case 0xFD91: return "i16x8.sub";
+  case 0xFD92: return "i16x8.sub_sat_s";
+  case 0xFD93: return "i16x8.sub_sat_u";
+  case 0xFD94: return "f64x2.nearest";
   case 0xFD95: return "i16x8.mul";
+  case 0xFD96: return "i16x8.min_s";
+  case 0xFD97: return "i16x8.min_u";
+  case 0xFD98: return "i16x8.max_s";
+  case 0xFD99: return "i16x8.max_u";
+  case 0xFD9B: return "i16x8.avgr_u";
+  case 0xFD9C: return "i16x8.extmul_low_i8x16_s";
+  case 0xFD9D: return "i16x8.extmul_high_i8x16_s";
+  case 0xFD9E: return "i16x8.extmul_low_i8x16_u";
+  case 0xFD9F: return "i16x8.extmul_high_i8x16_u";
+  case 0xFDA0: return "i32x4.abs";
+  case 0xFDA1: return "i32x4.neg";
+  case 0xFDA3: return "i32x4.all_true";
+  case 0xFDA4: return "i32x4.bitmask";
+  case 0xFDA7: return "i32x4.extend_low_i16x8_s";
+  case 0xFDA8: return "i32x4.extend_high_i16x8_s";
+  case 0xFDA9: return "i32x4.extend_low_i16x8_u";
+  case 0xFDAA: return "i32x4.extend_high_i16x8_u";
+  case 0xFDAB: return "i32x4.shl";
+  case 0xFDAC: return "i32x4.shr_s";
+  case 0xFDAD: return "i32x4.shr_u";
   case 0xFDAE: return "i32x4.add";
   case 0xFDB1: return "i32x4.sub";
   case 0xFDB5: return "i32x4.mul";
+  case 0xFDB6: return "i32x4.min_s";
+  case 0xFDB7: return "i32x4.min_u";
+  case 0xFDB8: return "i32x4.max_s";
+  case 0xFDB9: return "i32x4.max_u";
+  case 0xFDBA: return "i32x4.dot_i16x8_s";
+  case 0xFDBC: return "i32x4.extmul_low_i16x8_s";
+  case 0xFDBD: return "i32x4.extmul_high_i16x8_s";
+  case 0xFDBE: return "i32x4.extmul_low_i16x8_u";
+  case 0xFDBF: return "i32x4.extmul_high_i16x8_u";
+  case 0xFDC0: return "i64x2.abs";
+  case 0xFDC1: return "i64x2.neg";
+  case 0xFDC3: return "i64x2.all_true";
+  case 0xFDC4: return "i64x2.bitmask";
+  case 0xFDC7: return "i64x2.extend_low_i32x4_s";
+  case 0xFDC8: return "i64x2.extend_high_i32x4_s";
+  case 0xFDC9: return "i64x2.extend_low_i32x4_u";
+  case 0xFDCA: return "i64x2.extend_high_i32x4_u";
+  case 0xFDCB: return "i64x2.shl";
+  case 0xFDCC: return "i64x2.shr_s";
+  case 0xFDCD: return "i64x2.shr_u";
   case 0xFDCE: return "i64x2.add";
   case 0xFDD1: return "i64x2.sub";
   case 0xFDD5: return "i64x2.mul";
+  case 0xFDD6: return "i64x2.eq";
+  case 0xFDD7: return "i64x2.ne";
+  case 0xFDD8: return "i64x2.lt_s";
+  case 0xFDD9: return "i64x2.gt_s";
+  case 0xFDDA: return "i64x2.le_s";
+  case 0xFDDB: return "i64x2.ge_s";
+  case 0xFDDC: return "i64x2.extmul_low_i32x4_s";
+  case 0xFDDD: return "i64x2.extmul_high_i32x4_s";
+  case 0xFDDE: return "i64x2.extmul_low_i32x4_u";
+  case 0xFDDF: return "i64x2.extmul_high_i32x4_u";
+  case 0xFDE0: return "f32x4.abs";
+  case 0xFDE1: return "f32x4.neg";
+  case 0xFDE3: return "f32x4.sqrt";
   case 0xFDE4: return "f32x4.add";
   case 0xFDE5: return "f32x4.sub";
   case 0xFDE6: return "f32x4.mul";
   case 0xFDE7: return "f32x4.div";
+  case 0xFDE8: return "f32x4.min";
+  case 0xFDE9: return "f32x4.max";
+  case 0xFDEA: return "f32x4.pmin";
+  case 0xFDEB: return "f32x4.pmax";
+  case 0xFDEC: return "f64x2.abs";
+  case 0xFDED: return "f64x2.neg";
+  case 0xFDEF: return "f64x2.sqrt";
   case 0xFDF0: return "f64x2.add";
   case 0xFDF1: return "f64x2.sub";
   case 0xFDF2: return "f64x2.mul";
   case 0xFDF3: return "f64x2.div";
+  case 0xFDF4: return "f64x2.min";
+  case 0xFDF5: return "f64x2.max";
+  case 0xFDF6: return "f64x2.pmin";
+  case 0xFDF7: return "f64x2.pmax";
+  case 0xFDF8: return "i32x4.trunc_sat_f32x4_s";
+  case 0xFDF9: return "i32x4.trunc_sat_f32x4_u";
+  case 0xFDFA: return "f32x4.convert_i32x4_s";
+  case 0xFDFB: return "f32x4.convert_i32x4_u";
+  case 0xFDFC: return "i32x4.trunc_sat_f64x2_s_zero";
+  case 0xFDFD: return "i32x4.trunc_sat_f64x2_u_zero";
+  case 0xFDFE: return "f64x2.convert_low_i32x4_s";
+  case 0xFDFF: return "f64x2.convert_low_i32x4_u";
+  // 0xFD Relaxed SIMD (0x100..0x113 -> 0x1FD00..0x1FD13)
+  case 0x1FD00: return "i8x16.relaxed_swizzle";
+  case 0x1FD01: return "i32x4.relaxed_trunc_f32x4_s";
+  case 0x1FD02: return "i32x4.relaxed_trunc_f32x4_u";
+  case 0x1FD03: return "i32x4.relaxed_trunc_f64x2_s_zero";
+  case 0x1FD04: return "i32x4.relaxed_trunc_f64x2_u_zero";
+  case 0x1FD05: return "f32x4.relaxed_madd";
+  case 0x1FD06: return "f32x4.relaxed_nmadd";
+  case 0x1FD07: return "f64x2.relaxed_madd";
+  case 0x1FD08: return "f64x2.relaxed_nmadd";
+  case 0x1FD09: return "i8x16.relaxed_laneselect";
+  case 0x1FD0A: return "i16x8.relaxed_laneselect";
+  case 0x1FD0B: return "i32x4.relaxed_laneselect";
+  case 0x1FD0C: return "i64x2.relaxed_laneselect";
+  case 0x1FD0D: return "f32x4.relaxed_min";
+  case 0x1FD0E: return "f32x4.relaxed_max";
+  case 0x1FD0F: return "f64x2.relaxed_min";
+  case 0x1FD10: return "f64x2.relaxed_max";
+  case 0x1FD11: return "i16x8.relaxed_q15mulr_s";
+  case 0x1FD12: return "i16x8.relaxed_dot_i8x16_i7x16_s";
+  case 0x1FD13: return "i32x4.relaxed_dot_i8x16_i7x16_add_s";
+  // 0xFE Threads / Atomics
+  case 0xFE00: return "memory.atomic.notify";
+  case 0xFE01: return "memory.atomic.wait32";
+  case 0xFE02: return "memory.atomic.wait64";
+  case 0xFE03: return "atomic.fence";
+  case 0xFE10: return "i32.atomic.load";
+  case 0xFE11: return "i64.atomic.load";
+  case 0xFE12: return "i32.atomic.load8_u";
+  case 0xFE13: return "i32.atomic.load16_u";
+  case 0xFE14: return "i64.atomic.load8_u";
+  case 0xFE15: return "i64.atomic.load16_u";
+  case 0xFE16: return "i64.atomic.load32_u";
+  case 0xFE17: return "i32.atomic.store";
+  case 0xFE18: return "i64.atomic.store";
+  case 0xFE19: return "i32.atomic.store8";
+  case 0xFE1A: return "i32.atomic.store16";
+  case 0xFE1B: return "i64.atomic.store8";
+  case 0xFE1C: return "i64.atomic.store16";
+  case 0xFE1D: return "i64.atomic.store32";
+  case 0xFE1E: return "i32.atomic.rmw.add";
+  case 0xFE1F: return "i64.atomic.rmw.add";
+  case 0xFE20: return "i32.atomic.rmw8.add_u";
+  case 0xFE21: return "i32.atomic.rmw16.add_u";
+  case 0xFE22: return "i64.atomic.rmw8.add_u";
+  case 0xFE23: return "i64.atomic.rmw16.add_u";
+  case 0xFE24: return "i64.atomic.rmw32.add_u";
+  case 0xFE25: return "i32.atomic.rmw.sub";
+  case 0xFE26: return "i64.atomic.rmw.sub";
+  case 0xFE27: return "i32.atomic.rmw8.sub_u";
+  case 0xFE28: return "i32.atomic.rmw16.sub_u";
+  case 0xFE29: return "i64.atomic.rmw8.sub_u";
+  case 0xFE2A: return "i64.atomic.rmw16.sub_u";
+  case 0xFE2B: return "i64.atomic.rmw32.sub_u";
+  case 0xFE2C: return "i32.atomic.rmw.and";
+  case 0xFE2D: return "i64.atomic.rmw.and";
+  case 0xFE2E: return "i32.atomic.rmw8.and_u";
+  case 0xFE2F: return "i32.atomic.rmw16.and_u";
+  case 0xFE30: return "i64.atomic.rmw8.and_u";
+  case 0xFE31: return "i64.atomic.rmw16.and_u";
+  case 0xFE32: return "i64.atomic.rmw32.and_u";
+  case 0xFE33: return "i32.atomic.rmw.or";
+  case 0xFE34: return "i64.atomic.rmw.or";
+  case 0xFE35: return "i32.atomic.rmw8.or_u";
+  case 0xFE36: return "i32.atomic.rmw16.or_u";
+  case 0xFE37: return "i64.atomic.rmw8.or_u";
+  case 0xFE38: return "i64.atomic.rmw16.or_u";
+  case 0xFE39: return "i64.atomic.rmw32.or_u";
+  case 0xFE3A: return "i32.atomic.rmw.xor";
+  case 0xFE3B: return "i64.atomic.rmw.xor";
+  case 0xFE3C: return "i32.atomic.rmw8.xor_u";
+  case 0xFE3D: return "i32.atomic.rmw16.xor_u";
+  case 0xFE3E: return "i64.atomic.rmw8.xor_u";
+  case 0xFE3F: return "i64.atomic.rmw16.xor_u";
+  case 0xFE40: return "i64.atomic.rmw32.xor_u";
+  case 0xFE41: return "i32.atomic.rmw.xchg";
+  case 0xFE42: return "i64.atomic.rmw.xchg";
+  case 0xFE43: return "i32.atomic.rmw8.xchg_u";
+  case 0xFE44: return "i32.atomic.rmw16.xchg_u";
+  case 0xFE45: return "i64.atomic.rmw8.xchg_u";
+  case 0xFE46: return "i64.atomic.rmw16.xchg_u";
+  case 0xFE47: return "i64.atomic.rmw32.xchg_u";
+  case 0xFE48: return "i32.atomic.rmw.cmpxchg";
+  case 0xFE49: return "i64.atomic.rmw.cmpxchg";
+  case 0xFE4A: return "i32.atomic.rmw8.cmpxchg_u";
+  case 0xFE4B: return "i32.atomic.rmw16.cmpxchg_u";
+  case 0xFE4C: return "i64.atomic.rmw8.cmpxchg_u";
+  case 0xFE4D: return "i64.atomic.rmw16.cmpxchg_u";
+  case 0xFE4E: return "i64.atomic.rmw32.cmpxchg_u";
   default:
     return "";
   }
@@ -333,20 +644,38 @@ void printMemArg(llvm::raw_ostream &os, const Insn &ins, uint32_t naturalAlign) 
     os << " align=" << (1u << align);
 }
 
-uint32_t naturalLog2Align(uint16_t opcode) {
+uint32_t naturalLog2Align(uint32_t opcode) {
   switch (opcode) {
   case op::I32Load8S: case op::I32Load8U: case op::I64Load8S: case op::I64Load8U:
   case op::I32Store8: case op::I64Store8:
+  case op::I32AtomicLoad8U: case op::I64AtomicLoad8U:
+  case op::I32AtomicStore8: case op::I64AtomicStore8:
     return 0;
   case op::I32Load16S: case op::I32Load16U: case op::I64Load16S: case op::I64Load16U:
   case op::I32Store16: case op::I64Store16:
+  case op::I32AtomicLoad16U: case op::I64AtomicLoad16U:
+  case op::I32AtomicStore16: case op::I64AtomicStore16:
     return 1;
   case op::I32Load: case op::F32Load: case op::I64Load32S: case op::I64Load32U:
   case op::I32Store: case op::F32Store: case op::I64Store32:
+  case op::MemoryAtomicNotify: case op::MemoryAtomicWait32:
+  case op::I32AtomicLoad: case op::I64AtomicLoad32U:
+  case op::I32AtomicStore: case op::I64AtomicStore32:
     return 2;
   case op::I64Load: case op::F64Load: case op::I64Store: case op::F64Store:
+  case op::MemoryAtomicWait64: case op::I64AtomicLoad: case op::I64AtomicStore:
     return 3;
   default:
+    if ((opcode & 0xFF00u) == op::PrefixFE) {
+      uint32_t sub = opcode & 0xFFu;
+      if (sub >= 0x1E && sub <= 0x4E) {
+        uint32_t lane = (sub - 0x1E) % 7;
+        // 0: i32 (4B), 1: i64 (8B), 2: i32.8 (1B), 3: i32.16 (2B),
+        // 4: i64.8 (1B), 5: i64.16 (2B), 6: i64.32 (4B)
+        static const uint32_t kAlign[7] = {2, 3, 0, 1, 0, 1, 2};
+        return kAlign[lane];
+      }
+    }
     return 4; // v128
   }
 }
@@ -363,10 +692,34 @@ void printInsn(llvm::raw_ostream &os, const Module &mod, const FuncBody *fn,
   case op::Block:
   case op::Loop:
   case op::If:
+  case op::Try:
     printBlockType(os, mod, ins.imm);
+    break;
+  case op::TryTable:
+    printBlockType(os, mod, ins.imm);
+    if (fn && ins.imm2 < fn->tryTables.size()) {
+      for (const TryTableClause &cl : fn->tryTables[ins.imm2].clauses) {
+        if (cl.kind == 0)
+          os << " (catch " << cl.tagIdx << " " << cl.labelIdx << ")";
+        else if (cl.kind == 1)
+          os << " (catch_ref " << cl.tagIdx << " " << cl.labelIdx << ")";
+        else if (cl.kind == 2)
+          os << " (catch_all " << cl.labelIdx << ")";
+        else
+          os << " (catch_all_ref " << cl.labelIdx << ")";
+      }
+    }
     break;
   case op::Br:
   case op::BrIf:
+  case op::BrOnNull:
+  case op::BrOnNonNull:
+  case op::Catch:
+  case op::Throw:
+  case op::Rethrow:
+  case op::Delegate:
+  case op::CallRef:
+  case op::ReturnCallRef:
   case op::MemorySize:
   case op::MemoryGrow:
   case op::TableGet:
@@ -467,7 +820,7 @@ void printInsn(llvm::raw_ostream &os, const Module &mod, const FuncBody *fn,
     printMemArg(os, ins, naturalLog2Align(ins.opcode));
     break;
   default:
-    if ((ins.opcode & 0xFF00) == op::PrefixFD) {
+    if ((ins.opcode & 0xFF00u) == op::PrefixFD && (ins.opcode >> 16) == 0) {
       uint8_t sub = static_cast<uint8_t>(ins.opcode & 0xFF);
       if (sub <= 0x0B || sub == 0x5C || sub == 0x5D)
         printMemArg(os, ins, 4);
@@ -482,6 +835,19 @@ void printInsn(llvm::raw_ostream &os, const Module &mod, const FuncBody *fn,
       } else if (sub >= 0x15 && sub <= 0x22) {
         os << " " << ins.imm;
       }
+    } else if ((ins.opcode & 0xFF00u) == op::PrefixFE) {
+      uint8_t sub = static_cast<uint8_t>(ins.opcode & 0xFF);
+      if (sub != 0x03)
+        printMemArg(os, ins, naturalLog2Align(ins.opcode));
+    } else if ((ins.opcode & 0xFF00u) == op::PrefixFB) {
+      uint8_t sub = static_cast<uint8_t>(ins.opcode & 0xFF);
+      if ((sub >= 0x02 && sub <= 0x05) || (sub >= 0x08 && sub <= 0x0A) ||
+          (sub >= 0x11 && sub <= 0x13))
+        os << " " << ins.imm << " " << ins.imm2;
+      else if (sub == 0x00 || sub == 0x01 || sub == 0x06 || sub == 0x07 ||
+               (sub >= 0x0B && sub <= 0x0E) || sub == 0x10 ||
+               (sub >= 0x14 && sub <= 0x19))
+        os << " " << ins.imm;
     }
     break;
   }
@@ -554,14 +920,19 @@ WATOutput kraftwerk::wasm::printFunctionWAT(const Module &mod, uint32_t funcIdx,
       emitLine(ins.offset, ")");
       break;
     }
-    if ((ins.opcode == op::End || ins.opcode == op::Else) && indent > 1)
+    if ((ins.opcode == op::End || ins.opcode == op::Else ||
+         ins.opcode == op::Catch || ins.opcode == op::CatchAll ||
+         ins.opcode == op::Delegate) &&
+        indent > 1)
       --indent;
     std::string line(indent * 2, ' ');
     llvm::raw_string_ostream los(line);
     printInsn(los, mod, fn, ins, opts);
     emitLine(ins.offset, los.str());
     if (ins.opcode == op::Block || ins.opcode == op::Loop ||
-        ins.opcode == op::If || ins.opcode == op::Else)
+        ins.opcode == op::If || ins.opcode == op::Else ||
+        ins.opcode == op::Try || ins.opcode == op::TryTable ||
+        ins.opcode == op::Catch || ins.opcode == op::CatchAll)
       ++indent;
   }
   return out;
@@ -604,6 +975,9 @@ std::string kraftwerk::wasm::printModuleWAT(const Module &mod,
       else os << valTypeName(imp.globalType);
       os << ")";
       break;
+    case ExternKind::Tag:
+      os << "(tag (type " << imp.typeIdx << "))";
+      break;
     }
     os << ")\n";
   }
@@ -632,7 +1006,8 @@ std::string kraftwerk::wasm::printModuleWAT(const Module &mod,
     const char *k = ex.kind == ExternKind::Func ? "func"
                     : ex.kind == ExternKind::Table ? "table"
                     : ex.kind == ExternKind::Memory ? "memory"
-                                                    : "global";
+                    : ex.kind == ExternKind::Tag ? "tag"
+                                                 : "global";
     os << "  (export \"" << ex.name << "\" (" << k << " " << ex.index << "))\n";
   }
   if (mod.startFunc)

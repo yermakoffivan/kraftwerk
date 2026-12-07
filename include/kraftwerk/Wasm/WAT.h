@@ -30,8 +30,8 @@ struct WATOutput {
   std::vector<uint32_t> lineOffsets; // per line: byte offset in .wasm (0: none)
 };
 
-/// Canonical WAT mnemonic for a decoded opcode (core, 0xFC, or 0xFD SIMD).
-llvm::StringRef opcodeName(uint16_t opcode);
+/// Canonical WAT mnemonic for a decoded opcode (core, EH, 0xFB, 0xFC, 0xFD, 0xFE).
+llvm::StringRef opcodeName(uint32_t opcode);
 
 /// Prints one defined function as formatted WAT, tracking byte offsets per line.
 WATOutput printFunctionWAT(const Module &mod, uint32_t funcIdx,

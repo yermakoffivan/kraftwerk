@@ -27,20 +27,27 @@ namespace kraftwerk::wasm {
 struct WasmVal {
   ValType type = ValType::I32;
   uint64_t raw = 0; // bit pattern for i32/i64/f32/f64/ref
+  std::array<uint8_t, 16> vec{}; // 128-bit payload for v128
 
-  static WasmVal i32(int32_t v) { return {ValType::I32, static_cast<uint32_t>(v)}; }
-  static WasmVal i64(int64_t v) { return {ValType::I64, static_cast<uint64_t>(v)}; }
+  static WasmVal i32(int32_t v) { return {ValType::I32, static_cast<uint32_t>(v), {}}; }
+  static WasmVal i64(int64_t v) { return {ValType::I64, static_cast<uint64_t>(v), {}}; }
   static WasmVal f32(float v) {
     uint32_t b = 0;
     std::memcpy(&b, &v, 4);
-    return {ValType::F32, b};
+    return {ValType::F32, b, {}};
   }
   static WasmVal f64(double v) {
     uint64_t b = 0;
     std::memcpy(&b, &v, 8);
-    return {ValType::F64, b};
+    return {ValType::F64, b, {}};
   }
-  static WasmVal zero(ValType t) { return {t, 0}; }
+  static WasmVal v128(const std::array<uint8_t, 16> &bytes) {
+    WasmVal out;
+    out.type = ValType::V128;
+    out.vec = bytes;
+    return out;
+  }
+  static WasmVal zero(ValType t) { return {t, 0, {}}; }
 
   int32_t asI32() const { return static_cast<int32_t>(raw); }
   uint32_t asU32() const { return static_cast<uint32_t>(raw); }
@@ -107,6 +114,8 @@ private:
   std::map<uint32_t, std::array<uint8_t, 65536>> pages;
   std::vector<WasmVal> globalVals;
   std::vector<std::vector<std::optional<uint32_t>>> tables;
+  std::vector<bool> droppedData;
+  std::vector<bool> droppedElem;
   uint64_t steps = 0;
   uint32_t depth = 0;
 

@@ -105,6 +105,85 @@ def Wasm_MemoryFillOp : Wasm_Op<"memory_fill"> {
   let assemblyFormat = "$mem `,` $dst `,` $val `,` $len attr-dict";
 }
 
+def Wasm_MemoryInitOp : Wasm_Op<"memory_init"> {
+  let summary = "initialize linear memory range from passive data segment";
+  let arguments = (ins Wasm_Mem:$mem, I32:$dst, I32:$src, I32:$len,
+                       I32Attr:$dataIdx, I32Attr:$memIdx);
+  let results = (outs Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $dst `,` $src `,` $len attr-dict";
+}
+
+def Wasm_DataDropOp : Wasm_Op<"data_drop"> {
+  let summary = "drop a passive data segment";
+  let arguments = (ins Wasm_Mem:$mem, I32Attr:$dataIdx);
+  let results = (outs Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem attr-dict";
+}
+
+//===----------------------------------------------------------------------===//
+// Threads / Atomic memory ops (0xFE)
+//===----------------------------------------------------------------------===//
+
+def Wasm_AtomicFenceOp : Wasm_Op<"atomic_fence"> {
+  let summary = "sequentially consistent memory fence";
+  let arguments = (ins Wasm_Mem:$mem);
+  let results = (outs Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem attr-dict";
+}
+
+def Wasm_AtomicNotifyOp : Wasm_Op<"atomic_notify"> {
+  let summary = "notify threads waiting on an address";
+  let arguments = (ins Wasm_Mem:$mem, AnySignlessInteger:$addr, I32:$count,
+                       I32Attr:$memIdx, I64Attr:$offset);
+  let results = (outs I32:$woken, Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $addr `,` $count attr-dict `:` type($addr)";
+}
+
+def Wasm_AtomicWaitOp : Wasm_Op<"atomic_wait"> {
+  let summary = "wait on an i32 or i64 memory location";
+  let arguments = (ins Wasm_Mem:$mem, AnySignlessInteger:$addr,
+                       AnySignlessInteger:$expected, I64:$timeout,
+                       I32Attr:$memIdx, I64Attr:$offset);
+  let results = (outs I32:$status, Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $addr `,` $expected `,` $timeout attr-dict `:` type($addr) `,` type($expected)";
+}
+
+def Wasm_AtomicLoadOp : Wasm_Op<"atomic_load"> {
+  let summary = "atomic sequentially-consistent load from linear memory";
+  let arguments = (ins Wasm_Mem:$mem, AnySignlessInteger:$addr,
+                       I32Attr:$memIdx, I64Attr:$offset, I32Attr:$loadWidth);
+  let results = (outs AnySignlessInteger:$result, Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $addr attr-dict `:` type($addr) `->` type($result)";
+}
+
+def Wasm_AtomicStoreOp : Wasm_Op<"atomic_store"> {
+  let summary = "atomic sequentially-consistent store to linear memory";
+  let arguments = (ins Wasm_Mem:$mem, AnySignlessInteger:$addr,
+                       AnySignlessInteger:$value, I32Attr:$memIdx,
+                       I64Attr:$offset, I32Attr:$storeWidth);
+  let results = (outs Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $addr `,` $value attr-dict `:` type($addr) `,` type($value)";
+}
+
+def Wasm_AtomicRmwOp : Wasm_Op<"atomic_rmw"> {
+  let summary = "atomic read-modify-write (add/sub/and/or/xor/xchg)";
+  let arguments = (ins Wasm_Mem:$mem, AnySignlessInteger:$addr,
+                       AnySignlessInteger:$value, I32Attr:$memIdx,
+                       I64Attr:$offset, I32Attr:$width, StrAttr:$rmwOp);
+  let results = (outs AnySignlessInteger:$oldVal, Wasm_Mem:$newMem);
+  let assemblyFormat = "$rmwOp $mem `,` $addr `,` $value attr-dict `:` type($addr) `,` type($value) `->` type($oldVal)";
+}
+
+def Wasm_AtomicCmpxchgOp : Wasm_Op<"atomic_cmpxchg"> {
+  let summary = "atomic compare-exchange on linear memory";
+  let arguments = (ins Wasm_Mem:$mem, AnySignlessInteger:$addr,
+                       AnySignlessInteger:$expected,
+                       AnySignlessInteger:$replacement,
+                       I32Attr:$memIdx, I64Attr:$offset, I32Attr:$width);
+  let results = (outs AnySignlessInteger:$oldVal, Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $addr `,` $expected `,` $replacement attr-dict `:` type($addr) `,` type($expected) `,` type($replacement) `->` type($oldVal)";
+}
+
 //===----------------------------------------------------------------------===//
 // Globals, tables, and references
 //===----------------------------------------------------------------------===//
@@ -142,6 +221,52 @@ def Wasm_TableSizeOp : Wasm_Op<"table_size", [Pure]> {
   let arguments = (ins Wasm_Mem:$mem, I32Attr:$tableIdx);
   let results = (outs I32:$size);
   let assemblyFormat = "$mem attr-dict";
+}
+
+def Wasm_TableGrowOp : Wasm_Op<"table_grow"> {
+  let summary = "grow a table by delta elements initialized to initVal";
+  let arguments = (ins Wasm_Mem:$mem, AnyType:$initVal, I32:$delta,
+                       I32Attr:$tableIdx);
+  let results = (outs I32:$oldSize, Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $initVal `,` $delta attr-dict `:` type($initVal)";
+}
+
+def Wasm_TableFillOp : Wasm_Op<"table_fill"> {
+  let summary = "fill a range of table entries with a reference value";
+  let arguments = (ins Wasm_Mem:$mem, I32:$dst, AnyType:$val, I32:$len,
+                       I32Attr:$tableIdx);
+  let results = (outs Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $dst `,` $val `,` $len attr-dict `:` type($val)";
+}
+
+def Wasm_TableCopyOp : Wasm_Op<"table_copy"> {
+  let summary = "copy elements within or across tables";
+  let arguments = (ins Wasm_Mem:$mem, I32:$dst, I32:$src, I32:$len,
+                       I32Attr:$dstTable, I32Attr:$srcTable);
+  let results = (outs Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $dst `,` $src `,` $len attr-dict";
+}
+
+def Wasm_TableInitOp : Wasm_Op<"table_init"> {
+  let summary = "initialize table entries from an element segment";
+  let arguments = (ins Wasm_Mem:$mem, I32:$dst, I32:$src, I32:$len,
+                       I32Attr:$elemIdx, I32Attr:$tableIdx);
+  let results = (outs Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem `,` $dst `,` $src `,` $len attr-dict";
+}
+
+def Wasm_ElemDropOp : Wasm_Op<"elem_drop"> {
+  let summary = "drop a passive element segment";
+  let arguments = (ins Wasm_Mem:$mem, I32Attr:$elemIdx);
+  let results = (outs Wasm_Mem:$newMem);
+  let assemblyFormat = "$mem attr-dict";
+}
+
+def Wasm_RefEqOp : Wasm_Op<"ref_eq", [Pure]> {
+  let summary = "compare two references for equality";
+  let arguments = (ins AnyType:$lhs, AnyType:$rhs);
+  let results = (outs I32:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs) `,` type($rhs)";
 }
 
 def Wasm_RefNullOp : Wasm_Op<"ref_null", [Pure]> {
@@ -260,6 +385,18 @@ def Wasm_FMaxOp : Wasm_Op<"fmax", [Pure, AllTypesMatch<["lhs", "rhs", "result"]>
 def Wasm_TrapOp : Wasm_Op<"trap", [Terminator]> {
   let summary = "WebAssembly unreachable / runtime trap";
   let assemblyFormat = "attr-dict";
+}
+
+def Wasm_ThrowOp : Wasm_Op<"throw", [Terminator]> {
+  let summary = "WebAssembly exception throw";
+  let arguments = (ins Wasm_Mem:$mem, I32Attr:$tagIdx, Variadic<AnyType>:$args);
+  let assemblyFormat = "$tagIdx `(` $mem (`,` $args^)? `)` attr-dict `:` type($args)";
+}
+
+def Wasm_RethrowOp : Wasm_Op<"rethrow", [Terminator]> {
+  let summary = "WebAssembly exception rethrow";
+  let arguments = (ins Wasm_Mem:$mem, I32Attr:$depth);
+  let assemblyFormat = "$depth `(` $mem `)` attr-dict";
 }
 
 #endif

@@ -1,0 +1,80 @@
+# Extended WebAssembly opcodes: Fixed-width SIMD (0xFD), Relaxed SIMD (0xFD 0x100+),
+# Threads/Atomics (0xFE), Exception Handling (try/catch/throw + Tag section 13),
+# Bulk Memory/Table (0xFC), and i64 truncations in the interpreter.
+# REQUIRES: wasm-tools
+# RUN: clang --target=wasm32 -O2 -msimd128 -mrelaxed-simd -matomics -mbulk-memory -nostdlib -Wl,--no-entry -Wl,--export-all -Wl,--shared-memory -Wl,--max-memory=655360 %S/../Inputs/wasm/extended.c -o %t.wasm
+
+# WAT prints official names for all SIMD, Relaxed SIMD, and Atomic ops (no op_0x...).
+# RUN: kraftwerk-wasm %t.wasm --emit=wat | FileCheck %s --check-prefix=WAT
+# WAT-NOT: op_0x
+# WAT-DAG: i8x16.swizzle
+# WAT-DAG: i8x16.add_sat_s
+# WAT-DAG: v128.bitselect
+# WAT-DAG: i32x4.dot_i16x8_s
+# WAT-DAG: i32x4.bitmask
+# WAT-DAG: v128.any_true
+# WAT-DAG: v128.load8x8_s
+# WAT-DAG: i16x8.avgr_u
+# WAT-DAG: i8x16.narrow_i16x8_s
+# WAT-DAG: i8x16.popcnt
+# WAT-DAG: i16x8.extadd_pairwise_i8x16_s
+# WAT-DAG: i32x4.extmul_low_i16x8_s
+# WAT-DAG: f32x4.relaxed_madd
+# WAT-DAG: i32x4.trunc_sat_f32x4_s
+# WAT-DAG: i32.atomic.rmw.add
+# WAT-DAG: i32.atomic.rmw.xor
+# WAT-DAG: i32.atomic.rmw.cmpxchg
+# WAT-DAG: atomic.fence
+# WAT-DAG: i32.atomic.load
+# WAT-DAG: i32.atomic.store
+
+# Lifting & lowering to LLVM IR succeeds for SIMD, Relaxed SIMD, and Atomics.
+# RUN: kraftwerk-wasm %t.wasm --func=simd_mix --emit=llvm | FileCheck %s --check-prefix=SIMD1
+# SIMD1: define i32 @simd_mix(
+# SIMD1: load <16 x i8>
+# SIMD1: shufflevector
+
+# RUN: kraftwerk-wasm %t.wasm --func=simd_more --emit=llvm | FileCheck %s --check-prefix=SIMD2
+# SIMD2: define i32 @simd_more(
+# SIMD2: llvm.ctpop.v16i8
+
+# RUN: kraftwerk-wasm %t.wasm --func=simd_float_relaxed --emit=llvm | FileCheck %s --check-prefix=REL
+# REL: define float @simd_float_relaxed(
+# REL: fmul <4 x float>
+# REL: fadd <4 x float>
+# REL: llvm.sqrt.v4f32
+
+# RUN: kraftwerk-wasm %t.wasm --func=atomic_ops --emit=llvm | FileCheck %s --check-prefix=ATOM
+# ATOM: define i32 @atomic_ops(
+# ATOM: atomicrmw add ptr
+# ATOM: atomicrmw xor ptr
+# ATOM: cmpxchg ptr
+# ATOM: fence seq_cst
+# ATOM: load atomic i32
+# ATOM: store atomic i32
+
+# Pseudo-C decompilation of atomic_ops recovers clean atomic builtins.
+# RUN: kraftwerk-wasm %t.wasm --func=atomic_ops --emit=c | FileCheck %s --check-prefix=ATOMC
+# ATOMC: __atomic_fetch_add
+# ATOMC: __atomic_fetch_xor
+# ATOMC: __atomic_compare_exchange_n
+# ATOMC: __atomic_thread_fence
+
+# Interpreter executes atomics and i64.trunc_sat_f64_s accurately.
+# RUN: kraftwerk-wasm %t.wasm --emulate='atomic_ops(16,5)' | FileCheck %s --check-prefix=EMU1
+# EMU1: atomic_ops -> 10
+# RUN: kraftwerk-wasm %t.wasm --emulate='trunc64_test(42)' | FileCheck %s --check-prefix=EMU2
+# EMU2: trunc64_test -> 42
+
+# Exception Handling (Tag section 13, try/catch/throw) + table.size (0xFC10)
+# decode, print in WAT, lift to LLVM IR, and execute in the interpreter.
+# RUN: %python -c 'import sys; s=lambda i,d: bytes([i,len(d)])+d; b=b"\x00asm\x01\x00\x00\x00"+s(1,bytes([2,0x60,0,1,0x7f,0x60,1,0x7f,0]))+s(3,bytes([1,0]))+s(4,bytes([1,0x70,0,4]))+s(13,bytes([1,0,1]))+s(7,bytes([1,4])+b"ehfn"+bytes([0,0]))+s(10,bytes([1,10,0,0x06,0x7f,0xfc,0x10,0,0x07,0,0x0b,0x0b])); open(sys.argv[1],"wb").write(b)' %t.eh.wasm
+# RUN: kraftwerk-wasm %t.eh.wasm --emit=wat | FileCheck %s --check-prefix=EH
+# EH: try (result i32)
+# EH: table.size 0
+# EH: catch 0
+# RUN: kraftwerk-wasm %t.eh.wasm --func=ehfn --emit=llvm | FileCheck %s --check-prefix=EHLL
+# EHLL: define i32 @ehfn()
+# EHLL: call i32 @__wasm_table_size(i32 0)
+# RUN: kraftwerk-wasm %t.eh.wasm --emulate='ehfn()' | FileCheck %s --check-prefix=EHEMU
+# EHEMU: ehfn -> 4

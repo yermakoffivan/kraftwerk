@@ -13,6 +13,7 @@ add_mlir_library(KraftwerkWasmToLLVM
   MLIRLLVMCommonConversion
   MLIRLLVMDialect
   MLIRMathToLLVM
+  MLIRUBToLLVM
   MLIRVectorToLLVM
   MLIRBuiltinToLLVMIRTranslation
   MLIRLLVMToLLVMIRTranslation

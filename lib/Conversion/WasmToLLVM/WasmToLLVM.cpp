@@ -12,6 +12,7 @@
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
+#include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -267,6 +268,127 @@ void lowerWasmOps(ModuleOp mod, const Module &wasmMod) {
       LLVM::MemsetOp::create(b, loc, dst, byte, len, /*isVolatile=*/false);
       mf.replaceAllUsesWith(dummyMem(b, loc));
       mf.erase();
+    } else if (auto mi = dyn_cast<MemoryInitOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_memory_init",
+          LLVM::LLVMFunctionType::get(
+              voidTy, {b.getI32Type(), b.getI32Type(), b.getI32Type(), b.getI32Type(), b.getI32Type()}));
+      Value dIdx = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(mi.getDataIdx()));
+      Value mIdx = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(mi.getMemIdx()));
+      LLVM::CallOp::create(b, loc, fn, ValueRange{dIdx, mIdx, mi.getDst(), mi.getSrc(), mi.getLen()});
+      mi.replaceAllUsesWith(dummyMem(b, loc));
+      mi.erase();
+    } else if (auto dd = dyn_cast<DataDropOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_data_drop",
+          LLVM::LLVMFunctionType::get(voidTy, {b.getI32Type()}));
+      Value dIdx = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(dd.getDataIdx()));
+      LLVM::CallOp::create(b, loc, fn, ValueRange{dIdx});
+      dd.replaceAllUsesWith(dummyMem(b, loc));
+      dd.erase();
+    } else if (auto af = dyn_cast<AtomicFenceOp>(op)) {
+      LLVM::FenceOp::create(b, loc, LLVM::AtomicOrdering::seq_cst, "");
+      af.replaceAllUsesWith(dummyMem(b, loc));
+      af.erase();
+    } else if (auto an = dyn_cast<AtomicNotifyOp>(op)) {
+      Value ptr = computeLinearPtr(mod, b, loc, an.getAddr(), an.getMemIdx(), an.getOffset());
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_atomic_notify",
+          LLVM::LLVMFunctionType::get(b.getI32Type(), {ptrTy, b.getI32Type()}));
+      auto call = LLVM::CallOp::create(b, loc, fn, ValueRange{ptr, an.getCount()});
+      an.getWoken().replaceAllUsesWith(call.getResult());
+      an.getNewMem().replaceAllUsesWith(dummyMem(b, loc));
+      an.erase();
+    } else if (auto aw = dyn_cast<AtomicWaitOp>(op)) {
+      Value ptr = computeLinearPtr(mod, b, loc, aw.getAddr(), aw.getMemIdx(), aw.getOffset());
+      Type expTy = aw.getExpected().getType();
+      StringRef name = expTy.isInteger(64) ? "__wasm_atomic_wait64" : "__wasm_atomic_wait32";
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, name,
+          LLVM::LLVMFunctionType::get(b.getI32Type(), {ptrTy, expTy, b.getI64Type()}));
+      auto call = LLVM::CallOp::create(b, loc, fn, ValueRange{ptr, aw.getExpected(), aw.getTimeout()});
+      aw.getStatus().replaceAllUsesWith(call.getResult());
+      aw.getNewMem().replaceAllUsesWith(dummyMem(b, loc));
+      aw.erase();
+    } else if (auto ald = dyn_cast<AtomicLoadOp>(op)) {
+      Value ptr = computeLinearPtr(mod, b, loc, ald.getAddr(), ald.getMemIdx(), ald.getOffset());
+      Type resTy = ald.getResult().getType();
+      int32_t w = ald.getLoadWidth();
+      unsigned align = static_cast<unsigned>(w / 8);
+      Value loaded;
+      if (auto it = dyn_cast<IntegerType>(resTy); it && static_cast<int32_t>(it.getWidth()) > w) {
+        Type narrow = b.getIntegerType(w);
+        Value raw = LLVM::LoadOp::create(b, loc, narrow, ptr, align,
+                                         /*isVolatile=*/false, /*isNonTemporal=*/false,
+                                         /*isInvariant=*/false, /*isInvariantGroup=*/false,
+                                         LLVM::AtomicOrdering::seq_cst);
+        loaded = arith::ExtUIOp::create(b, loc, resTy, raw);
+      } else {
+        loaded = LLVM::LoadOp::create(b, loc, resTy, ptr, align,
+                                      /*isVolatile=*/false, /*isNonTemporal=*/false,
+                                      /*isInvariant=*/false, /*isInvariantGroup=*/false,
+                                      LLVM::AtomicOrdering::seq_cst);
+      }
+      ald.getResult().replaceAllUsesWith(loaded);
+      ald.getNewMem().replaceAllUsesWith(dummyMem(b, loc));
+      ald.erase();
+    } else if (auto ast = dyn_cast<AtomicStoreOp>(op)) {
+      Value ptr = computeLinearPtr(mod, b, loc, ast.getAddr(), ast.getMemIdx(), ast.getOffset());
+      Value val = ast.getValue();
+      int32_t w = ast.getStoreWidth();
+      unsigned align = static_cast<unsigned>(w / 8);
+      if (auto it = dyn_cast<IntegerType>(val.getType());
+          it && static_cast<int32_t>(it.getWidth()) > w)
+        val = arith::TruncIOp::create(b, loc, b.getIntegerType(w), val);
+      LLVM::StoreOp::create(b, loc, val, ptr, align,
+                            /*isVolatile=*/false, /*isNonTemporal=*/false,
+                            /*isInvariantGroup=*/false,
+                            LLVM::AtomicOrdering::seq_cst);
+      ast.replaceAllUsesWith(dummyMem(b, loc));
+      ast.erase();
+    } else if (auto rmw = dyn_cast<AtomicRmwOp>(op)) {
+      Value ptr = computeLinearPtr(mod, b, loc, rmw.getAddr(), rmw.getMemIdx(), rmw.getOffset());
+      Value val = rmw.getValue();
+      Type resTy = rmw.getOldVal().getType();
+      int32_t w = rmw.getWidth();
+      if (auto it = dyn_cast<IntegerType>(val.getType());
+          it && static_cast<int32_t>(it.getWidth()) > w)
+        val = arith::TruncIOp::create(b, loc, b.getIntegerType(w), val);
+      StringRef kind = rmw.getRmwOp();
+      LLVM::AtomicBinOp binOp =
+          kind == "add"  ? LLVM::AtomicBinOp::add
+          : kind == "sub" ? LLVM::AtomicBinOp::sub
+          : kind == "and" ? LLVM::AtomicBinOp::_and
+          : kind == "or"  ? LLVM::AtomicBinOp::_or
+          : kind == "xor" ? LLVM::AtomicBinOp::_xor
+                          : LLVM::AtomicBinOp::xchg;
+      Value old = LLVM::AtomicRMWOp::create(b, loc, binOp, ptr, val,
+                                            LLVM::AtomicOrdering::seq_cst);
+      if (old.getType() != resTy)
+        old = arith::ExtUIOp::create(b, loc, resTy, old);
+      rmw.getOldVal().replaceAllUsesWith(old);
+      rmw.getNewMem().replaceAllUsesWith(dummyMem(b, loc));
+      rmw.erase();
+    } else if (auto cx = dyn_cast<AtomicCmpxchgOp>(op)) {
+      Value ptr = computeLinearPtr(mod, b, loc, cx.getAddr(), cx.getMemIdx(), cx.getOffset());
+      Value exp = cx.getExpected(), repl = cx.getReplacement();
+      Type resTy = cx.getOldVal().getType();
+      int32_t w = cx.getWidth();
+      if (auto it = dyn_cast<IntegerType>(exp.getType());
+          it && static_cast<int32_t>(it.getWidth()) > w) {
+        Type narrow = b.getIntegerType(w);
+        exp = arith::TruncIOp::create(b, loc, narrow, exp);
+        repl = arith::TruncIOp::create(b, loc, narrow, repl);
+      }
+      Value pair = LLVM::AtomicCmpXchgOp::create(
+          b, loc, ptr, exp, repl, LLVM::AtomicOrdering::seq_cst,
+          LLVM::AtomicOrdering::seq_cst);
+      Value old = LLVM::ExtractValueOp::create(b, loc, pair, ArrayRef<int64_t>{0});
+      if (old.getType() != resTy)
+        old = arith::ExtUIOp::create(b, loc, resTy, old);
+      cx.getOldVal().replaceAllUsesWith(old);
+      cx.getNewMem().replaceAllUsesWith(dummyMem(b, loc));
+      cx.erase();
     } else if (auto gg = dyn_cast<GlobalGetOp>(op)) {
       Type ty = gg.getType();
       if (isa<FuncRefType, ExternRefType>(ty)) ty = ptrTy;
@@ -545,6 +667,22 @@ void lowerWasmOps(ModuleOp mod, const Module &wasmMod) {
       LLVM::CallOp::create(b, loc, getTrapDecl(mod, b, loc), ValueRange{});
       LLVM::UnreachableOp::create(b, loc);
       tp.erase();
+    } else if (auto th = dyn_cast<ThrowOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_throw",
+          LLVM::LLVMFunctionType::get(voidTy, {b.getI32Type()}));
+      Value tag = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(th.getTagIdx()));
+      LLVM::CallOp::create(b, loc, fn, ValueRange{tag});
+      LLVM::UnreachableOp::create(b, loc);
+      th.erase();
+    } else if (auto rt = dyn_cast<RethrowOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_rethrow",
+          LLVM::LLVMFunctionType::get(voidTy, {b.getI32Type()}));
+      Value d = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(rt.getDepth()));
+      LLVM::CallOp::create(b, loc, fn, ValueRange{d});
+      LLVM::UnreachableOp::create(b, loc);
+      rt.erase();
     } else if (auto rn = dyn_cast<RefNullOp>(op)) {
       Value np = LLVM::ZeroOp::create(b, loc, ptrTy);
       rn.replaceAllUsesWith(UnrealizedConversionCastOp::create(b, loc, rn.getType(), np).getResult(0));
@@ -560,6 +698,12 @@ void lowerWasmOps(ModuleOp mod, const Module &wasmMod) {
       Value eq = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, p, np);
       rin.replaceAllUsesWith(arith::ExtUIOp::create(b, loc, b.getI32Type(), eq).getResult());
       rin.erase();
+    } else if (auto req = dyn_cast<RefEqOp>(op)) {
+      Value pl = UnrealizedConversionCastOp::create(b, loc, ptrTy, req.getLhs()).getResult(0);
+      Value pr = UnrealizedConversionCastOp::create(b, loc, ptrTy, req.getRhs()).getResult(0);
+      Value eq = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, pl, pr);
+      req.replaceAllUsesWith(arith::ExtUIOp::create(b, loc, b.getI32Type(), eq).getResult());
+      req.erase();
     } else if (auto tg = dyn_cast<TableGetOp>(op)) {
       Value np = LLVM::ZeroOp::create(b, loc, ptrTy);
       tg.replaceAllUsesWith(UnrealizedConversionCastOp::create(b, loc, tg.getType(), np).getResult(0));
@@ -568,8 +712,60 @@ void lowerWasmOps(ModuleOp mod, const Module &wasmMod) {
       ts.replaceAllUsesWith(dummyMem(b, loc));
       ts.erase();
     } else if (auto tsz = dyn_cast<TableSizeOp>(op)) {
-      tsz.replaceAllUsesWith(arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(0)).getResult());
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_table_size",
+          LLVM::LLVMFunctionType::get(b.getI32Type(), {b.getI32Type()}));
+      Value tid = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(tsz.getTableIdx()));
+      auto call = LLVM::CallOp::create(b, loc, fn, ValueRange{tid});
+      tsz.replaceAllUsesWith(call.getResult());
       tsz.erase();
+    } else if (auto tgr = dyn_cast<TableGrowOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_table_grow",
+          LLVM::LLVMFunctionType::get(b.getI32Type(), {b.getI32Type(), ptrTy, b.getI32Type()}));
+      Value tid = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(tgr.getTableIdx()));
+      Value pv = UnrealizedConversionCastOp::create(b, loc, ptrTy, tgr.getInitVal()).getResult(0);
+      auto call = LLVM::CallOp::create(b, loc, fn, ValueRange{tid, pv, tgr.getDelta()});
+      tgr.getOldSize().replaceAllUsesWith(call.getResult());
+      tgr.getNewMem().replaceAllUsesWith(dummyMem(b, loc));
+      tgr.erase();
+    } else if (auto tfl = dyn_cast<TableFillOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_table_fill",
+          LLVM::LLVMFunctionType::get(voidTy, {b.getI32Type(), b.getI32Type(), ptrTy, b.getI32Type()}));
+      Value tid = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(tfl.getTableIdx()));
+      Value pv = UnrealizedConversionCastOp::create(b, loc, ptrTy, tfl.getVal()).getResult(0);
+      LLVM::CallOp::create(b, loc, fn, ValueRange{tid, tfl.getDst(), pv, tfl.getLen()});
+      tfl.replaceAllUsesWith(dummyMem(b, loc));
+      tfl.erase();
+    } else if (auto tcp = dyn_cast<TableCopyOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_table_copy",
+          LLVM::LLVMFunctionType::get(
+              voidTy, {b.getI32Type(), b.getI32Type(), b.getI32Type(), b.getI32Type(), b.getI32Type()}));
+      Value dt = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(tcp.getDstTable()));
+      Value st = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(tcp.getSrcTable()));
+      LLVM::CallOp::create(b, loc, fn, ValueRange{dt, st, tcp.getDst(), tcp.getSrc(), tcp.getLen()});
+      tcp.replaceAllUsesWith(dummyMem(b, loc));
+      tcp.erase();
+    } else if (auto tin = dyn_cast<TableInitOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_table_init",
+          LLVM::LLVMFunctionType::get(
+              voidTy, {b.getI32Type(), b.getI32Type(), b.getI32Type(), b.getI32Type(), b.getI32Type()}));
+      Value ei = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(tin.getElemIdx()));
+      Value ti = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(tin.getTableIdx()));
+      LLVM::CallOp::create(b, loc, fn, ValueRange{ei, ti, tin.getDst(), tin.getSrc(), tin.getLen()});
+      tin.replaceAllUsesWith(dummyMem(b, loc));
+      tin.erase();
+    } else if (auto ed = dyn_cast<ElemDropOp>(op)) {
+      auto fn = getOrDeclareLLVMFunc(
+          mod, b, loc, "__wasm_elem_drop",
+          LLVM::LLVMFunctionType::get(voidTy, {b.getI32Type()}));
+      Value ei = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(ed.getElemIdx()));
+      LLVM::CallOp::create(b, loc, fn, ValueRange{ei});
+      ed.replaceAllUsesWith(dummyMem(b, loc));
+      ed.erase();
     } else if (isa<kraftwerk::vm::EnterOp, kraftwerk::vm::InsnOp, kraftwerk::vm::ExitOp>(op)) {
       op->erase();
     }
@@ -677,6 +873,7 @@ kraftwerk::wasm::translateWasmToLLVM(ModuleOp srcMod, const Module &wasmMod,
   populateMathToLLVMConversionPatterns(tc, patterns);
   cf::populateControlFlowToLLVMConversionPatterns(tc, patterns);
   populateFuncToLLVMConversionPatterns(tc, patterns);
+  ub::populateUBToLLVMConversionPatterns(tc, patterns);
   populateVectorToLLVMConversionPatterns(tc, patterns);
 
   LLVMConversionTarget target(*ctx);
