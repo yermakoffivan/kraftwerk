@@ -934,14 +934,27 @@ unsigned BinaryImage::addImportThunks() {
     return addImportThunksA64();
   if (archKind == Arch::ARM)
     return addImportThunksARM();
-  if (imports.empty() ||
-      (archKind != Arch::X86_64 && archKind != Arch::X86_32))
+  if (archKind != Arch::X86_64 && archKind != Arch::X86_32)
     return 0;
   // i386 PIC stubs jump through ebx = the GOT (.got.plt).
   uint64_t got = 0;
   for (const Segment &sg : segs)
     if (sg.name == ".got.plt")
       got = sg.addr;
+  // A slot that is no import but holds a function the image defines (the
+  // loader wrote it: an exported, preemptible symbol): the entry stands for
+  // that function.
+  auto alias = [&](uint64_t a, uint64_t slot) {
+    ArrayRef<uint8_t> v = bytesAt(slot);
+    unsigned n = archKind == Arch::X86_64 ? 8 : 4;
+    if (v.size() < n)
+      return;
+    uint64_t target = 0;
+    for (unsigned k = 0; k < n; ++k)
+      target |= uint64_t(v[k]) << (8 * k);
+    if (target && target != a && isExecutable(target))
+      pltAliases[a] = target;
+  };
   // The import a thunk at `a` jumps through: [48] FF 25 disp32 (x86-64:
   // rip-relative; i386: absolute), i386 PIC FF A3 disp32 ([ebx + disp]).
   auto thunkAt = [&](uint64_t a) -> std::optional<std::string> {
@@ -957,8 +970,10 @@ unsigned BinaryImage::addImportThunks() {
         return std::nullopt;
       uint64_t slot = b[1] == 0x25 ? uint64_t(d) : uint32_t(got + d);
       auto it = imports.find(slot);
-      if (it == imports.end())
+      if (it == imports.end()) {
+        alias(a, slot);
         return std::nullopt;
+      }
       return it->second;
     }
     unsigned p = 0;
@@ -970,8 +985,10 @@ unsigned BinaryImage::addImportThunks() {
                            uint32_t(b[p + 4]) << 16 | uint32_t(b[p + 5]) << 24);
     uint64_t slot = a + p + 6 + int64_t(disp);
     auto it = imports.find(slot);
-    if (it == imports.end())
+    if (it == imports.end()) {
+      alias(a, slot);
       return std::nullopt;
+    }
     return it->second;
   };
   std::set<uint64_t> cands(funcs.begin(), funcs.end());
@@ -1062,8 +1079,6 @@ std::optional<uint64_t> adrpValue(uint32_t w, uint64_t pc) {
 } // namespace
 
 unsigned BinaryImage::addImportThunksA64() {
-  if (imports.empty())
-    return 0;
   // PLT entries: [bti c] adrp x16, P; ldr x17, [x16, #o]; add x16, x16, #o;
   // br x17. The GOT slot is P + o.
   unsigned added = 0;
@@ -1083,13 +1098,23 @@ unsigned BinaryImage::addImportThunksA64() {
       if ((w1 & 0xffc003ff) != 0xf9400211 || w3 != 0xd61f0220)
         continue;
       uint64_t slot = *page + ((w1 >> 10) & 0xfff) * 8;
-      auto it = imports.find(slot);
-      if (it == imports.end())
-        continue;
       // With BTI the entry starts one instruction earlier.
       uint64_t entryAddr = a;
       if (a >= sg.addr + 4 && word(bytesAt(a - 4)) == 0xd503245f)
         entryAddr = a - 4;
+      auto it = imports.find(slot);
+      if (it == imports.end()) {
+        // A slot holding a function the image defines: an alias of it.
+        ArrayRef<uint8_t> v = bytesAt(slot);
+        if (v.size() >= 8) {
+          uint64_t target = 0;
+          for (unsigned k = 0; k < 8; ++k)
+            target |= uint64_t(v[k]) << (8 * k);
+          if (target && target != entryAddr && isExecutable(target))
+            pltAliases[entryAddr] = target;
+        }
+        continue;
+      }
       if (thunks.count(entryAddr))
         continue;
       nameThunk(entryAddr, it->second);

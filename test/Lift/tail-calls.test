@@ -17,4 +17,4 @@
 # RUN: clang++ --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/arm/proto.cpp -o %t.proto.so
 # RUN: kraftwerk-server %t.proto.so --tool=lift --tool-args='{"addr":"_Z3mixixii","view":"c"}' | FileCheck %s --check-prefix=ITANIUM
 # ITANIUM: uint64_t mix(int rdi, long long rsi, int rdx, int rcx) {
-# ITANIUM-NEXT: return ((rsi >> 3) + rdi + rcx * rdx) & 0xffffffff;
+# ITANIUM-NEXT: return (uint64_t)(rdi + (uint32_t)(rsi >> 3) + rcx * rdx);

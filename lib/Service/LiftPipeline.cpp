@@ -2898,6 +2898,9 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         else
           name = "bpf_kfunc_" + llvm::utohexstr(site, true);
       } else {
+      // A PLT entry of a function the image defines: that function.
+      if (auto al = image.pltAliasMap().find(a); al != image.pltAliasMap().end())
+        a = al->second;
       std::string user = nameOf ? nameOf(a) : std::string();
       // A function with a prototype of its own (C++ mangling, or a C name
       // the headers declare): a typed call under its symbol (or the user's

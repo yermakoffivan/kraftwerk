@@ -470,8 +470,31 @@ std::optional<Prototype> PrototypeDB::function(llvm::StringRef name) const {
   // JNI entry points found in the binary or declared in the app's DEX.
   if (auto p = extraPrototype(plain))
     return p;
-  if (plain.starts_with("?") || plain.starts_with("_Z"))
-    return prototypeFromMangledName(plain);
+  if (plain.starts_with("?") || plain.starts_with("_Z")) {
+    auto p = prototypeFromMangledName(plain);
+    // Sizes of the platform: the Itanium path makes every integer
+    // register-wide and both assume LP64 (pointers, references, long 8);
+    // the library's sizes are C's (int 4; i386, 32-bit ARM and Windows).
+    if (p && lib) {
+      uint64_t ptr = lib->layout(json::Object{{"ptr", "void"}}).size;
+      auto fix = [&](CType &c) {
+        llvm::StringRef sp = llvm::StringRef(c.spelling).trim();
+        if (c.pointer || sp.ends_with("*") || sp.ends_with("&")) {
+          if (ptr)
+            c.size = unsigned(ptr);
+          return;
+        }
+        if (c.cls == CType::Int && lib->definition(sp))
+          if (auto lay = lib->layout(json::Value(sp.str())); lay.size && lay.cls == TypeLibrary::Layout::Int)
+            c.size = unsigned(lay.size);
+      };
+      if (!p->retUnknown) // (a placeholder: the full register)
+        fix(p->ret);
+      for (auto &[n, t] : p->params)
+        fix(t);
+    }
+    return p;
+  }
   if (auto p = libraryFunction(plain))
     return p;
   // stdcall-decorated or underscore-prefixed spellings.

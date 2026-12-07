@@ -1,0 +1,12 @@
+# Calls of a shared object's own exported functions go through PLT entries
+# whose GOT slots hold those functions (no import): the call is the
+# function's, named and typed from its mangling (x86-64, i386, AArch64).
+# RUN: clang++ --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld %S/../Inputs/plt-alias.cpp -o %t64.so
+# RUN: kraftwerk-server %t64.so --tool=lift --tool-args='{"addr":"run","view":"c"}' | FileCheck %s
+# RUN: clang++ --target=i386-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld %S/../Inputs/plt-alias.cpp -o %t32.so
+# RUN: kraftwerk-server %t32.so --tool=lift --tool-args='{"addr":"run","view":"c"}' | FileCheck %s
+# RUN: clang++ --target=aarch64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld %S/../Inputs/plt-alias.cpp -o %ta64.so
+# RUN: kraftwerk-server %ta64.so --tool=lift --tool-args='{"addr":"run","view":"c"}' | FileCheck %s
+# CHECK: = checksum(
+# CHECK: = scale(
+# CHECK-NOT: sub_

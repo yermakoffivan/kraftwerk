@@ -264,8 +264,21 @@ constant offsets and `DataDirectory[i].VirtualAddress` at variable
 indexes (scaled by the element size; the member must have the access's
 size). Variable types may be pointers spelled with `*` (`void *ret =
 mmap(...)`), declared one per line; arrays and function types stay
-integers. Still open: variable indexes through stack and global objects,
-types of non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
+integers.
+
+Calls of a shared object's own exported functions go through PLT entries
+whose GOT slots hold those functions (preemptible symbols, no import).
+`BinaryImage::pltAliasMap` now has them for x86-64, i386 and AArch64 too
+(before only 32-bit ARM, and nothing without imports), and the lift
+pipeline follows an alias at a constant call target: the call is the
+function's, named and typed from its symbol (`checksum(rdi, rsi)` instead
+of `sub_15e0(...)` with every argument register; `test/Service/
+plt-alias.test`). Prototypes from C++ manglings take the platform's sizes
+from the library (pointers, references, `int`, `long`): the Itanium path
+made every integer 8 bytes and both assumed LP64, which read i386 stack
+arguments wrong. Stored lifts: lift-format 3. Still open: variable indexes
+through stack and global objects, types of non-library calls in the
+pseudo C (own functions' parameter types as evidence), pointer types with `*`, `p->arr[i]` and nested structs,
 the self-contained option.
 
 ## Phase 7 (later): editing

@@ -562,7 +562,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 2; // 2: platform type libraries (names, constants)
+  constexpr int kLiftFormat = 3; // 2: platform type libraries; 3: PLT aliases, mangling sizes
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
