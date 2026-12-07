@@ -112,7 +112,7 @@
 # PSEUDO-NEXT: _STARTUPINFOW.dwFlags = STARTF_USESHOWWINDOW;
 # PSEUDO: _STARTUPINFOW.wShowWindow = 5;
 # Stores nothing reads (spills, the call's return address) are gone.
-# PSEUDO-NEXT: uint32_t ret = CreateProcessW(NULL, rcx, NULL, NULL, FALSE, 0, NULL, NULL, &_STARTUPINFOW, &_PROCESS_INFORMATION);
+# PSEUDO-NEXT: BOOL ret = CreateProcessW(NULL, rcx, NULL, NULL, FALSE, 0, NULL, NULL, &_STARTUPINFOW, &_PROCESS_INFORMATION);
 # PSEUDO-NOT: UNSUPPORTED
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"distance","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOFP
 # PSEUDOFP: double distance(double xmm0, double xmm1) {

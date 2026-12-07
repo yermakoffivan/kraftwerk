@@ -84,6 +84,6 @@
 # RUN: kraftwerk-server %t.imp.dll --tool=lift --tool-args='{"addr":"waitsum","view":"c"}' | FileCheck %s --check-prefix=IMP
 # IMP: C signature: i32 waitsum([esp+4], [esp+8])
 # IMP: Sleep(arg1);
-# IMP-NEXT: uint32_t ret = GetTickCount();
+# IMP-NEXT: DWORD ret = GetTickCount();
 # IMP-NEXT: Sleep(arg2);
 # IMP-NEXT: return arg1 * 3 + arg2 + ret;

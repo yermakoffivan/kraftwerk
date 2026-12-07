@@ -220,8 +220,21 @@ wide-char pointers as literals (`L"..."`); `==`/`!=` against a call result
 with `ret_consts` is named (`GetLastError() == ERROR_ALREADY_EXISTS`);
 constants stored to struct fields with a constant set are named
 (`dwFlags = STARTF_USESHOWWINDOW`, via `kraftwerk.field` metadata). Stored
-lifts are invalidated (lift-format 2). Still open: type propagation (typed
-variable declarations such as `HANDLE h`), `p->arr[i]` and nested structs,
+lifts are invalidated (lift-format 2).
+
+Type propagation (first step, `Printer::InferTypes`): a call result takes
+the function's return type, a value passed to a library function the
+parameter's type (through no-op casts); the result type wins over uses,
+uses must agree. Only types spelled as a name (`HANDLE`, `DWORD`, `int`,
+`size_t`) of the value's size; pointer-class types only for values never
+used in arithmetic (`void *` stays an integer). Signed types only if no use
+reads them as unsigned (lshr, udiv, urem, unsigned compares); a zext of an
+`int` prints through the unsigned type, a returned pointer variable through
+a cast. A value passed as one parameter name only is named after it
+(`HANDLE hObject = CreateFileW(...)`); pointer variables compare with
+`NULL` and a `HANDLE` with `INVALID_HANDLE_VALUE`. Still open: propagation
+through phis, loads and stores (struct fields, locals), types of
+non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
 the self-contained option.
 
 ## Phase 7 (later): editing

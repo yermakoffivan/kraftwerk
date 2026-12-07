@@ -3,17 +3,28 @@
 # constant set (flags as ORs), null pointers are NULL, BOOL constants
 # TRUE/FALSE, constant strings literals, negative signed arguments decimal,
 # and constants compared with a result that has a constant set are named.
+# Variables take the library's types (from call results and the parameters
+# they are passed as) and the parameter's name; pointer variables compare
+# with NULL / INVALID_HANDLE_VALUE and return through a cast.
 # RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/typed-c.c -o %t.elf
-# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW,CreateFileW,CloseHandle
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"already_running","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ERR
 # ERR: #include <windows.h>
 # ERR: CreateMutexW(NULL, TRUE, L"kw-once");
-# ERR: GetLastError();
+# ERR: DWORD ret{{.*}} = GetLastError();
 # ERR: == ERROR_ALREADY_EXISTS
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"rwx","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ALLOC
-# ALLOC: VirtualAlloc(NULL, rcx, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+# ALLOC: LPVOID ret = VirtualAlloc(NULL, rcx, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+# ALLOC-NEXT: return (uint64_t)ret;
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"ask","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=BOX
-# BOX: MessageBoxW(NULL, L"Sure?", L"kw-once", MB_YESNO | MB_ICONQUESTION)
+# BOX: int ret = MessageBoxW(NULL, L"Sure?", L"kw-once", MB_YESNO | MB_ICONQUESTION)
+# An int zero-extended: through the unsigned type.
+# BOX-NEXT: return (uint64_t)(uint32_t)ret;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"touch","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=HANDLE
+# HANDLE: HANDLE hObject;
+# HANDLE: hObject = CreateFileW(rcx, GENERIC_WRITE, FILE_SHARE_NONE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+# HANDLE: if (hObject == INVALID_HANDLE_VALUE) {
+# HANDLE: ret = CloseHandle(hObject);
 
 # RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/argnotes.c -o %t.so
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"map_it","view":"c"}' | FileCheck %s --check-prefix=MMAP

@@ -1192,6 +1192,15 @@ class Printer {
   std::set<const llvm::Instruction *> live;
   std::map<const llvm::AtomicCmpXchgInst *, std::pair<std::string, std::string>> cmpxchg_names;  // old, ok
   std::string NewName(const llvm::Value *v);
+  // Kraftwerk: types and names of values from the platform types (see
+  // InferTypes); VarType is the declared type of a printed value.
+  std::map<const llvm::Value *, std::string> var_types, name_hints;
+  std::set<const llvm::Value *> signed_vars, pointer_vars;
+  void InferTypes();
+  std::string VarType(const llvm::Value *v) const {
+    auto it = var_types.find(v);
+    return it != var_types.end() ? it->second : CType(v->getType());
+  }
 
   llvm::Function &F;
   const llvm::DataLayout &DL;
@@ -1478,6 +1487,122 @@ Expr Printer::FCompare(const llvm::FCmpInst *c) {
   }
 }
 
+// Kraftwerk: a value's type from the functions of the platform types it
+// comes from and goes to: a call's result has the return type, an argument
+// the parameter's type (through casts of the same width). Evidence must
+// agree (the result type wins over its uses); the type is a typedef or
+// builtin name of the value's size; a pointer type only for a value never
+// used in arithmetic. A value passed as one parameter name only is named
+// after it (hFile).
+void Printer::InferTypes() {
+  const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+  if (!lib)
+    return;
+  auto root = [](const llvm::Value *v) {
+    while (auto *c = llvm::dyn_cast<llvm::CastInst>(v)) {
+      if (!c->isNoopCast(c->getModule()->getDataLayout()))
+        break;
+      v = c->getOperand(0);
+    }
+    return v;
+  };
+  struct Evidence {
+    std::string def;           // the return type of the call it is
+    std::set<std::string> use; // parameter types it is passed as
+    std::set<std::string> names;
+    const llvm::json::Value *defType = nullptr, *useType = nullptr;
+  };
+  std::map<const llvm::Value *, Evidence> ev;
+  for (auto &bb : F)
+    for (auto &i : bb) {
+      auto *c = llvm::dyn_cast<llvm::CallBase>(&i);
+      const llvm::json::Object *e = c ? LibFunc(c) : nullptr;
+      if (!e)
+        continue;
+      if (const llvm::json::Value *r = e->get("ret"); r && !c->getType()->isVoidTy()) {
+        ev[c].def = lib->spell(*r);
+        ev[c].defType = r;
+      }
+      const llvm::json::Array *ps = e->getArray("params");
+      if (!ps)
+        continue;
+      for (unsigned k = 0; k < c->arg_size() && k < ps->size(); ++k) {
+        const llvm::json::Object *p = (*ps)[k].getAsObject();
+        const llvm::json::Value *t = p ? p->get("type") : nullptr;
+        const llvm::Value *a = root(c->getArgOperand(k));
+        if (!t || !llvm::isa<llvm::Instruction>(a))
+          continue;
+        Evidence &x = ev[a];
+        x.use.insert(lib->spell(*t));
+        x.useType = t;
+        if (auto n = p->getString("name"); n && !n->empty())
+          x.names.insert(n->str());
+      }
+    }
+  auto arithmeticFree = [&](const llvm::Value *v, auto &self, int depth) -> bool {
+    for (const llvm::User *u : v->users()) {
+      if (llvm::isa<llvm::CallBase, llvm::ReturnInst, llvm::PHINode, llvm::SelectInst>(u))
+        continue;
+      if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u); st && st->getValueOperand() == v)
+        continue;
+      if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(u); cmp && cmp->isEquality())
+        continue;
+      if (auto *c = llvm::dyn_cast<llvm::CastInst>(u);
+          c && c->isNoopCast(c->getModule()->getDataLayout()) && depth < 4 && self(c, self, depth + 1))
+        continue;
+      return false;
+    }
+    return true;
+  };
+  for (auto &[v, x] : ev) {
+    std::string t;
+    const llvm::json::Value *jt = nullptr;
+    if (!x.def.empty()) {
+      t = x.def;
+      jt = x.defType;
+    } else if (x.use.size() == 1) {
+      t = *x.use.begin();
+      jt = x.useType;
+    }
+    if (x.names.size() == 1 && !llvm::isa<llvm::Argument>(v))
+      name_hints[v] = *x.names.begin();
+    if (t.empty() || !jt)
+      continue;
+    // A name only ("HANDLE", "DWORD", "int"): a declaration list stays C.
+    bool ident = !t.empty() && (std::isalpha((unsigned char)t[0]) || t[0] == '_');
+    for (char ch : t)
+      ident = ident && (std::isalnum((unsigned char)ch) || ch == '_' || ch == ' ');
+    if (!ident || t == "void")
+      continue;
+    auto lay = lib->layout(*jt);
+    unsigned w = Width(v->getType());
+    if (lay.size * 8 != w || !(lay.cls == lay.Int || lay.cls == lay.Pointer))
+      continue;
+    if (lay.cls == lay.Pointer && !arithmeticFree(v, arithmeticFree, 0))
+      continue;
+    // A signed type: no use may read it as unsigned (a zext prints through
+    // the unsigned type).
+    if (lay.cls == lay.Int && lay.isSigned) {
+      bool ok = true;
+      for (const llvm::User *u : v->users()) {
+        if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(u))
+          ok &= b->getOpcode() != llvm::Instruction::LShr && b->getOpcode() != llvm::Instruction::UDiv &&
+                b->getOpcode() != llvm::Instruction::URem;
+        else if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(u))
+          ok &= !cmp->isUnsigned();
+        else if (llvm::isa<llvm::UIToFPInst>(u) || llvm::isa<llvm::IntrinsicInst>(u))
+          ok = false;
+      }
+      if (!ok)
+        continue;
+      signed_vars.insert(v);
+    }
+    if (lay.cls == lay.Pointer)
+      pointer_vars.insert(v);
+    var_types[v] = t;
+  }
+}
+
 std::string Printer::NewName(const llvm::Value *v) {
   // a short, meaningful LLVM name is kept (v.i -> v_i); the rest are tN
   std::string base;
@@ -1492,7 +1617,9 @@ std::string Printer::NewName(const llvm::Value *v) {
     }
     base.clear();
   }
-  if (v->hasName()) {
+  if (auto h = name_hints.find(v); h != name_hints.end())
+    base = h->second;  // Kraftwerk: the parameter it is passed as
+  else if (v->hasName()) {
     for (char c : v->getName()) {
       base += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
     }
@@ -1761,9 +1888,40 @@ Expr Printer::Compare(const llvm::ICmpInst *c, llvm::CmpInst::Predicate pred) {
   if (!CType(l->getType()).size()) {
     return Unsupported(c);
   }
-  if (pred == llvm::CmpInst::ICMP_EQ || pred == llvm::CmpInst::ICMP_NE)
-    if (auto e = NamedResultCompare(l, r, pred == llvm::CmpInst::ICMP_EQ ? "==" : "!="))
+  if (pred == llvm::CmpInst::ICMP_EQ || pred == llvm::CmpInst::ICMP_NE) {
+    const char *op = pred == llvm::CmpInst::ICMP_EQ ? "==" : "!=";
+    if (auto e = NamedResultCompare(l, r, op))
       return *e;
+    // A pointer variable against 0 (NULL) or a HANDLE against -1
+    // (INVALID_HANDLE_VALUE).
+    auto src = [&](const llvm::Value *v) {
+      for (auto *c = llvm::dyn_cast<llvm::CastInst>(v); c && folded.count(c); c = llvm::dyn_cast<llvm::CastInst>(v))
+        v = c->getOperand(0);
+      return v;
+    };
+    const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+    for (int swap = 0; swap < 2 && lib; ++swap) {
+      const llvm::Value *a = swap ? r : l, *b = swap ? l : r;
+      const llvm::Value *v = src(a);
+      auto *k = llvm::dyn_cast<llvm::ConstantInt>(b);
+      if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(b); ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+        k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0));
+      if (!pointer_vars.count(v) || !(k || llvm::isa<llvm::ConstantPointerNull>(b)))
+        continue;
+      std::string name;
+      if (!k || k->isZero()) {
+        name = "NULL";
+        uses_null = true;
+      } else if (k->isAllOnesValue() && var_types[v] == "HANDLE" &&
+                 lib->entry(kraftwerk::service::TypeLibrary::Const, "INVALID_HANDLE_VALUE")) {
+        name = "INVALID_HANDLE_VALUE";
+      }
+      if (name.empty())
+        continue;
+      Expr ve{names.count(v) ? names[v] : Value(v).s, kPrimary};
+      return Bin(ve, op, {name, kPrimary}, kEquality);
+    }
+  }
   switch (pred) {
     case llvm::CmpInst::ICMP_EQ: return Bin(Value(l), "==", Value(r), kEquality);
     case llvm::CmpInst::ICMP_NE: return Bin(Value(l), "!=", Value(r), kEquality);
@@ -1912,7 +2070,10 @@ Expr Printer::Compute(const llvm::Instruction *i) {
     const llvm::Value *o = c->getOperand(0);
     const unsigned from = Width(o->getType());
     switch (c->getOpcode()) {
-      case Instruction::ZExt: return Cast(CType(i->getType()), Value(o));
+      case Instruction::ZExt:
+        if (signed_vars.count(o))  // Kraftwerk: an int variable, zero-extended
+          return Cast(CType(i->getType()), Cast(CType(o->getType()), Value(o)));
+        return Cast(CType(i->getType()), Value(o));
       case Instruction::SExt:
         computing = i;
         if (from == 1) {  // i1 -1 / 0
@@ -2332,6 +2493,7 @@ std::string Printer::Print() {
       ++k;
     }
   }
+  InferTypes();
   // every printed value's name, up front: an edge may assign a phi of a later
   // block. In a function with several blocks they are declared at the top
   // (C99 has no declaration right after a label).
@@ -2363,7 +2525,7 @@ std::string Printer::Print() {
         continue;  // printed by name
       if (!names.count(&i))  // (induction variables are named already)
         names[&i] = NewName(&i);
-      const std::string t = CType(i.getType());
+      const std::string t = VarType(&i);
       decls[t.empty() ? "UNSUPPORTED_TYPE" : t].push_back(names[&i]);
     }
   }
@@ -2412,7 +2574,7 @@ std::string Printer::Print() {
   };
   // define (one block) or assign (several) a printed value
   auto define = [&](const llvm::Instruction *i, const std::string &name, const std::string &expr) {
-    const std::string t = CType(i->getType());
+    const std::string t = VarType(i);
     if (multi) {
       stmt(name + " = " + expr + ";");
     } else {
@@ -2628,7 +2790,15 @@ std::string Printer::Print() {
       }
       if (auto *rt = llvm::dyn_cast<llvm::ReturnInst>(&i)) {
         if (!flat && rt->getReturnValue()) {
-          stmt("return " + Value(rt->getReturnValue()).s + ";");
+          const llvm::Value *rv = rt->getReturnValue();
+          Expr e = Value(rv);
+          const llvm::Value *src = rv;  // Kraftwerk: a pointer variable as the integer result
+          for (auto *c = llvm::dyn_cast<llvm::CastInst>(src); c && folded.count(c);
+               c = llvm::dyn_cast<llvm::CastInst>(src))
+            src = c->getOperand(0);
+          if (pointer_vars.count(src))
+            e = Cast(CType(rv->getType()), e);
+          stmt("return " + e.s + ";");
         } else if (multi && !flat) {
           stmt("return;");
         }

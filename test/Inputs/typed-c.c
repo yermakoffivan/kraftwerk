@@ -1,15 +1,19 @@
 // Calls through an import address table (make-pe-from-elf.py --imports
-// KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW) whose
+// KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW,
+// CreateFileW,CloseHandle) whose
 // arguments and results the pseudo C names from the Windows type library.
 // See test/Service/typed-c.test.
 
 #define MS __attribute__((ms_abi))
 
-void *__kraftwerk_iat[4] = {0};
+void *__kraftwerk_iat[6] = {0};
 
 typedef MS void *(*mutex_fn)(void *, int, const unsigned short *);
 typedef MS unsigned (*error_fn)(void);
 typedef MS void *(*alloc_fn)(void *, unsigned long long, unsigned, unsigned);
+typedef MS void *(*create_fn)(const unsigned short *, unsigned, unsigned, void *,
+                              unsigned, unsigned, void *);
+typedef MS int (*close_fn)(void *);
 typedef MS int (*box_fn)(void *, const unsigned short *, const unsigned short *, unsigned);
 
 static const unsigned short kName[] = {'k', 'w', '-', 'o', 'n', 'c', 'e', 0};
@@ -29,4 +33,13 @@ MS void *rwx(unsigned long long size) {
 MS int ask(void) {
   static const unsigned short text[] = {'S', 'u', 'r', 'e', '?', 0};
   return ((box_fn)__kraftwerk_iat[3])(0, text, kName, 0x24);
+}
+
+// A HANDLE variable named after the parameter it is passed as (hObject),
+// compared with INVALID_HANDLE_VALUE.
+MS int touch(const unsigned short *path) {
+  void *h = ((create_fn)__kraftwerk_iat[4])(path, 0x40000000u, 0, 0, 4, 0x80, 0);
+  if (h == (void *)-1)
+    return 0;
+  return ((close_fn)__kraftwerk_iat[5])(h);
 }
