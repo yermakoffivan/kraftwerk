@@ -184,12 +184,19 @@ void service::runAnalysis(Session &session, const AnalysisOptions &opts,
     std::vector<std::vector<uint64_t>> callees(level.size());
     parallelFor(level.size(), threads, progress.cancel, [&](unsigned k) {
       FunctionExtent ext = dis.walk(*img, g.nodes[level[k]], 20000);
+      // A PLT entry of a function the image defines is that function (as
+      // the lift's calls see it: rewriteStateCalls looks the summary up
+      // under the function's address).
+      auto add = [&](uint64_t c) {
+        if (auto al = img->pltAliasMap().find(c); al != img->pltAliasMap().end())
+          c = al->second;
+        if (img->isExecutable(c))
+          callees[k].push_back(c);
+      };
       for (uint64_t c : ext.calls)
-        if (img->isExecutable(c))
-          callees[k].push_back(c);
+        add(c);
       for (uint64_t c : ext.tailCalls)
-        if (img->isExecutable(c))
-          callees[k].push_back(c);
+        add(c);
     });
     std::vector<unsigned> next;
     for (unsigned k = 0; k < level.size(); ++k) {

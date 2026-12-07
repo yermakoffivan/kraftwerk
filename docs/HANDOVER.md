@@ -4,7 +4,7 @@ Start here in a new session, then read `docs/design.md`.
 
 ## Status in one paragraph
 
-Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 142 lit tests at 2026-12-07 (141 pass and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 143 lit tests at 2026-12-07 (142 pass and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
 
 ## Todo
 
@@ -584,6 +584,29 @@ unpacking, Studio view.
 - Studio "demangle" is global (`store.demangle`, deep link `demangle=1`): the server adds `targetDemangled`/`refDemangled`/`labelDemangled` to instructions and a `demangled` map (mangled tokens in the views) to lift results; `web/src/demangle.ts` collects them, `shownName()` displays them, and CodeView replaces tokens with widgets, so the document text, search, links and renames keep the mangled names.
 - Pseudo C: `uadd/usub/sadd/ssub.sat`, `ctlz`, `cttz` (helpers that return the width for 0) and `bitreverse` (test/Service/pseudoc.test).
 - `kraftwerk-java` ships in the packages.
+
+## Pseudo C fixes (2026-12-07, after debug info phase 4)
+
+- Calls through a PLT entry to a function the library defines now use
+  that function's summary: `runAnalysis` and `computeCSignature` resolve
+  `pltAliasMap` like `rewriteStateCalls` already did (before, the summary
+  was stored under the PLT address and never found, so the call passed
+  every argument register and the caller's own signature grew to all of
+  them plus ymmh).
+- A store the next memory operation overwrites in full (`push rax` as an
+  8-byte allocation, then `mov qword [rsp], 0`) no longer counts as
+  reading the register on entry ("incomplete: reads rax on entry").
+  A `push rax` slot only written by a callee still counts.
+- The printer types other integer widths (i33/i65 trip counts: was a
+  `()` cast) and 256/512-bit vectors as C23 `unsigned _BitInt(N)`
+  (was `UNSUPPORTED` for `bitcast <32 x i8> to <2 x i128>` and its
+  `extractelement`s), and prints lane-wise vector compares and their
+  sext/zext/trunc (`pcmpeqb`: `x == 0 ? 0xff : 0` per lane); constant
+  lanes print as constants.
+- Test: `test/Service/pseudoc-wide.test` (`test/Inputs/wide.c`).
+  `user-types.test` now applies `init`'s prototype: its body is a bare
+  `ret`, and only the missing summary had passed it `&cfg`.
+- `kLiftFormat` 7.
 
 ## Next items (in priority order)
 

@@ -39,6 +39,8 @@
 # RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"check","decl":"int check(config_t *cfg, int index)"}' | FileCheck %s --check-prefix=APPLY
 # RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"global:g_cfg","decl":"struct config","var":"g_config"}' | FileCheck %s --check-prefix=APPLY
 # RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"local:use_local:-30","decl":"config_t","var":"cfg"}' | FileCheck %s --check-prefix=APPLY
+# init's body reads nothing (an empty asm): its prototype passes the object.
+# RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"init","decl":"void init(config_t *c)"}' | FileCheck %s --check-prefix=APPLY
 # APPLY: applied
 # RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"check","decl":"int check(nosuch_t *p)"}' | FileCheck %s --check-prefix=BAD
 # BAD: error: unknown type 'nosuch_t'
@@ -62,7 +64,7 @@
 # GLOBAL: return (uint64_t)(g_config.flags + {{.*}}g_config.name[rdi & 0xf]);
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=LOCAL
 # LOCAL: config_t cfg;  // at stack + 0x{{[0-9a-f]+}} (local_30)
-# LOCAL: init(&cfg,
+# LOCAL: init(&cfg);
 # LOCAL: return (uint64_t)(cfg.flags + {{.*}}cfg.name[rdi & 0xf]);
 
 # Removing a type: the lifter's view again.

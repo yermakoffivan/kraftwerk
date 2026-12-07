@@ -335,7 +335,9 @@ class Printer {
     }
     if (auto *v = llvm::dyn_cast<llvm::FixedVectorType>(t)) {  // a vector is its bits
       const unsigned b = static_cast<unsigned>(v->getPrimitiveSizeInBits().getFixedValue());
-      return b == 8 || b == 16 || b == 32 || b == 64 || b == 128 ? b : 0;
+      // Kraftwerk: 256- and 512-bit vectors (ymm, zmm, or what LLVM forms
+      // from two halves) as unsigned _BitInt(N).
+      return b == 8 || b == 16 || b == 32 || b == 64 || b == 128 || b == 256 || b == 512 ? b : 0;
     }
     return t->isIntegerTy() ? t->getIntegerBitWidth() : 0;
   }
@@ -385,8 +387,15 @@ class Printer {
       case 32: return "uint32_t";
       case 64: return "uint64_t";
       case 128: return "unsigned __int128";
-      default: return "";
+      default: return BitIntType(Width(t), false);
     }
+  }
+  // Kraftwerk: other widths (i65 trip counts, 256-bit vectors) as C23
+  // _BitInt(N), which clang and gcc support.
+  static std::string BitIntType(unsigned w, bool isSigned) {
+    if (w < 2 || w > 65535)
+      return "";
+    return (isSigned ? "_BitInt(" : "unsigned _BitInt(") + std::to_string(w) + ")";
   }
   static std::string SType(unsigned w) {
     switch (w) {
@@ -395,7 +404,7 @@ class Printer {
       case 32: return "int32_t";
       case 64: return "int64_t";
       case 128: return "__int128";
-      default: return "";
+      default: return BitIntType(w, true);
     }
   }
   static std::string UType(unsigned w) {
@@ -406,7 +415,7 @@ class Printer {
       case 32: return "uint32_t";
       case 64: return "uint64_t";
       case 128: return "unsigned __int128";
-      default: return "";
+      default: return BitIntType(w, false);
     }
   }
 
@@ -785,6 +794,7 @@ class Printer {
   std::optional<Expr> TableLoad(const llvm::LoadInst *l);
   // a vector value's lane k, as its C type (FP lanes as double / float)
   Expr LaneOf(const llvm::Value *v, unsigned k);
+  std::optional<Expr> LaneCompare(const llvm::ICmpInst *c, unsigned k);
   // bits as the lane type, and back: double <-> uint64_t through memcpy
   Expr FromBits(llvm::Type *t, const Expr &bits);
   Expr ToBits(llvm::Type *t, const Expr &v);
@@ -1646,6 +1656,18 @@ Expr Printer::Constant(const llvm::APInt &v) {
   if (w <= 64) {
     return {Hex(v.getZExtValue()), kPrimary};
   }
+  if (w > 128) {  // Kraftwerk: _BitInt(N), from 64-bit pieces
+    const std::string t = "(" + UType(w) + ")";
+    std::string out;
+    for (int k = int((w + 63) / 64) - 1; k >= 0; --k) {
+      const uint64_t piece = v.lshr(unsigned(k) * 64).trunc(64).getZExtValue();
+      if (!piece)
+        continue;
+      std::string p = k ? t + Hex(piece) + " << " + std::to_string(k * 64) : Hex(piece);
+      out = out.empty() ? p : out + " | " + p;
+    }
+    return out.empty() ? Expr{"0", kPrimary} : Expr{"(" + out + ")", kPrimary};
+  }
   if (v.getActiveBits() <= 64) {
     return {"(unsigned __int128)" + Hex(v.getZExtValue()), kUnary};
   }
@@ -1734,6 +1756,10 @@ Expr Printer::ToBits(llvm::Type *t, const Expr &v) {
 Expr Printer::LaneOf(const llvm::Value *v, unsigned k) {
   llvm::Type *lt = Lane(v->getType());
   const unsigned ew = LaneWidth(v->getType());
+  // Kraftwerk: a constant's lane is a constant.
+  if (auto *kc = llvm::dyn_cast<llvm::Constant>(v); kc && lt->isIntegerTy())
+    if (auto bits = VectorBits(kc))
+      return Constant(bits->extractBits(ew, k * ew));
   const Expr whole = Value(v);
   const Expr bits = k == 0 ? Cast(UType(ew), whole)
                            : Cast(UType(ew), Bin(whole, ">>", {std::to_string(k * ew), kPrimary}, kShift));
@@ -1878,9 +1904,78 @@ Expr Printer::Vector(const llvm::Instruction *i) {
       return Cast(UType(W), ToBits(from, Value(c->getOperand(0))));
     }
   }
+  // Kraftwerk: lane-wise compares (pcmpeqb & co.: a mask of bools) and
+  // integer casts of the lanes (the compare's sext to all ones).
+  if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(i)) {
+    std::vector<std::optional<Expr>> lanes(n);
+    for (unsigned k = 0; k < n; ++k)
+      if (auto l = LaneCompare(cmp, k))
+        lanes[k] = *l;
+      else
+        return Unsupported(i);
+    return pack(lanes);
+  }
+  if (auto *c = llvm::dyn_cast<llvm::CastInst>(i);
+      c && (c->getOpcode() == Instruction::SExt || c->getOpcode() == Instruction::ZExt ||
+            c->getOpcode() == Instruction::Trunc) &&
+      lt->isIntegerTy() && c->getOperand(0)->getType()->isVectorTy()) {
+    const llvm::Value *src = c->getOperand(0);
+    const unsigned sw = LaneWidth(src->getType());
+    std::vector<std::optional<Expr>> lanes(n);
+    for (unsigned k = 0; k < n; ++k) {
+      if (sw == 1) {  // a bool lane: all ones (sext) or 1 (zext)
+        std::optional<Expr> b;
+        if (auto *sc = llvm::dyn_cast<llvm::ICmpInst>(src))
+          b = LaneCompare(sc, k);
+        else if (Width(src->getType()))
+          b = Bin(Bin(Value(src), ">>", {std::to_string(k), kPrimary}, kShift), "&", {"1", kPrimary}, kBitAnd);
+        if (!b)
+          return Unsupported(i);
+        const Expr one = c->getOpcode() == Instruction::SExt
+                             ? Constant(llvm::APInt::getAllOnes(ew))
+                             : Expr{"1", kPrimary};
+        lanes[k] = Expr{Paren(*b, kTernary + 1) + " ? " + one.s + " : 0", kTernary};
+        continue;
+      }
+      if (!UType(sw).size())
+        return Unsupported(i);
+      Expr l = LaneOf(src, k);
+      if (c->getOpcode() == Instruction::SExt)
+        l = Cast(SType(sw), l);
+      lanes[k] = Cast(UType(ew), l);
+    }
+    return pack(lanes);
+  }
   return Unsupported(i);
 }
 
+// Kraftwerk: lane k of a vector compare as a C condition.
+std::optional<Expr> Printer::LaneCompare(const llvm::ICmpInst *c, unsigned k) {
+  using P = llvm::CmpInst::Predicate;
+  llvm::Type *t = c->getOperand(0)->getType();
+  const unsigned ew = LaneWidth(t);
+  if (!t->isVectorTy() || !Lane(t)->isIntegerTy() || !UType(ew).size() || ew == 1)
+    return std::nullopt;
+  const char *op = nullptr;
+  bool sgn = false;
+  switch (c->getPredicate()) {
+    case P::ICMP_EQ: op = "=="; break;
+    case P::ICMP_NE: op = "!="; break;
+    case P::ICMP_UGT: op = ">"; break;
+    case P::ICMP_UGE: op = ">="; break;
+    case P::ICMP_ULT: op = "<"; break;
+    case P::ICMP_ULE: op = "<="; break;
+    case P::ICMP_SGT: op = ">", sgn = true; break;
+    case P::ICMP_SGE: op = ">=", sgn = true; break;
+    case P::ICMP_SLT: op = "<", sgn = true; break;
+    case P::ICMP_SLE: op = "<=", sgn = true; break;
+    default: return std::nullopt;
+  }
+  Expr a = LaneOf(c->getOperand(0), k), b = LaneOf(c->getOperand(1), k);
+  if (sgn)
+    a = Cast(SType(ew), a), b = Cast(SType(ew), b);
+  return Bin(a, op, b, std::string(op) == "==" || std::string(op) == "!=" ? kEquality : kRelational);
+}
 
 Expr Printer::FCompare(const llvm::FCmpInst *c) {
   const Expr a = Value(c->getOperand(0)), b = Value(c->getOperand(1));

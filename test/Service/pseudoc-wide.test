@@ -1,0 +1,15 @@
+# Pseudo C: 256-bit vectors as unsigned _BitInt(256), lane-wise compares,
+# and calls through the PLT to a function of the same library typed by the
+# callee's summary (no longer every argument register).
+# RUN: clang --target=x86_64-linux-gnu -O2 -mavx2 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld %S/../Inputs/wide.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"perm","view":"c"}' | FileCheck %s --check-prefix=PERM
+# PERM-NOT: UNSUPPORTED
+# PERM: unsigned _BitInt(256)
+# PERM: = (unsigned __int128)
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"cmpz","view":"c"}' | FileCheck %s --check-prefix=CMPZ
+# CMPZ-NOT: UNSUPPORTED
+# CMPZ: == 0 ? 0xff : 0
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"caller","view":"c"}' | FileCheck %s --check-prefix=CALLER
+# CALLER: caller(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
+# CALLER: = aligned({{.*}} + 1));
+# CALLER-NOT: xmm0

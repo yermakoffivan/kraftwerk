@@ -809,6 +809,9 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         label = t->second;
         s = importSummary(label, conv, &PrototypeDB::forImage(image));
       } else if (callees) {
+        // A PLT entry of a function the image defines: that function.
+        if (auto al = image.pltAliasMap().find(key); al != image.pltAliasMap().end())
+          key = al->second;
         s = callees(key);
       }
     } else if (auto ld = target.getDefiningOp<mach::LoadOp>();
@@ -1432,6 +1435,23 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           st && isPrivateSpill(st.getAddr())) {
         push(st.getMem());
         continue;
+      }
+      // A store the next memory operation overwrites in full before
+      // anything reads memory (`push rax` as an 8-byte allocation, then
+      // `mov qword [rsp], 0`): what it stored is no input.
+      if (auto st = dyn_cast<mach::StoreOp>(d); st && st.getResult().hasOneUse()) {
+        auto next = dyn_cast<mach::StoreOp>(*st.getResult().getUsers().begin());
+        bool same = next && next.getMem() == st.getResult();
+        if (same && next.getAddr() != st.getAddr()) {
+          auto a = offsetFrom(st.getAddr(), entryRsp), b = offsetFrom(next.getAddr(), entryRsp);
+          same = a && b && *a == *b;
+        }
+        if (same && next.getValue().getType().getIntOrFloatBitWidth() >=
+                        st.getValue().getType().getIntOrFloatBitWidth()) {
+          push(st.getMem());
+          push(st.getAddr());
+          continue;
+        }
       }
       // Saving the incoming value of a callee-saved register (push rbx in
       // a prologue) is not a use: under the convention that value means
