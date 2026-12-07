@@ -289,6 +289,13 @@ the printer's `LibFunc` falls back to it, so values passed to or returned
 from such calls take the types the library can lay out (`long t1 = ...;
 use(t1, ret)`).
 
+Array elements at variable indexes extend from record pointer parameters
+to record objects: globals (`inttoptr(idx * size + A)`) and stack objects
+(`gep(gep(stack, idx * size), C)`), printed `g.ColorTable[i & 0xf]`. The
+lift records each object's record (and a global's address) as
+`kraftwerk.record`; the printer's `ElemBases` gives the three kinds of
+base to `ArrayElement`. Lift-format 4.
+
 Self-contained pseudo C (`makeSelfContained`, `lib/Service/SelfContainedC.cpp`;
 the `lift` tool's `self_contained`, `POST /api/pseudo/self-contained`,
 Studio's "self-contained" switch on the C tab, deep link

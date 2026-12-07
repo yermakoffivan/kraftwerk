@@ -801,38 +801,125 @@ class Printer {
     return {"UNSUPPORTED(\"" + IRText(v) + "\")", kPrimary};
   }
   Expr Address(const llvm::Value *ptr) { return Value(ptr); }
-  // Kraftwerk: an element of an array field through a record pointer
-  // parameter at a variable index: inttoptr(add(add(ptrtoint p, C), idx *
-  // size)) -> p->arr[idx] (C at the array or one of its elements, size the
-  // access's). `parts` gets the address computation (folded away when
-  // nothing else uses it).
+  // Kraftwerk: an element of an array field at a variable index, of a
+  // record behind a pointer parameter (inttoptr(add(add(ptrtoint p, C),
+  // idx * size)) -> p->arr[idx]), of a global record object
+  // (inttoptr(add(idx * size, A)) -> g.arr[idx]) or of a stack record object
+  // (gep(gep(stack, idx * size), C) -> o.arr[idx]); C (A) at the array or
+  // one of its elements, size the access's. `parts` gets the address
+  // computation (folded away when nothing else uses it).
+  struct ElemBase {
+    std::string text;  // "p->", "g.", "o."
+    const kraftwerk::service::RecordType *rec;
+    int64_t c;               // offset in the record
+    const llvm::Value *x;    // the scaled index
+    std::vector<const llvm::Instruction *> parts;
+  };
+  // The record objects (kraftwerk.record): globals by address, stack
+  // objects by their offset in the frame.
+  struct RecObj {
+    const llvm::Value *v;
+    const kraftwerk::service::RecordType *rec;
+    const llvm::Value *frame;  // the stack (null for a global)
+    int64_t at;                // address or frame offset
+  };
+  const std::vector<RecObj> &RecordObjects() {
+    if (rec_objs_built)
+      return rec_objs;
+    rec_objs_built = true;
+    auto add = [&](const llvm::Value *v, const llvm::MDNode *md, const llvm::Value *frame, int64_t at) {
+      auto *n = md && md->getNumOperands() ? llvm::dyn_cast<llvm::MDString>(md->getOperand(0)) : nullptr;
+      if (!n || !v->hasName())
+        return;
+      if (const kraftwerk::service::RecordType *rec = types->record(n->getString()); rec && !rec->fields.empty())
+        rec_objs.push_back({v, rec, frame, at});
+    };
+    for (const llvm::GlobalVariable &g : F.getParent()->globals())
+      if (const llvm::MDNode *md = g.getMetadata("kraftwerk.record"); md && md->getNumOperands() == 2)
+        if (auto *k = llvm::mdconst::dyn_extract<llvm::ConstantInt>(md->getOperand(1)))
+          add(&g, md, nullptr, k->getSExtValue());
+    for (const auto &bb : F)
+      for (const auto &i : bb)
+        if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&i))
+          if (const llvm::MDNode *md = gep->getMetadata("kraftwerk.record"))
+            if (auto *k = gep->getNumIndices() == 1 ? llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1)) : nullptr;
+                k && gep->getSourceElementType()->isIntegerTy(8))
+              add(gep, md, gep->getPointerOperand(), k->getSExtValue());
+    return rec_objs;
+  }
+  std::vector<RecObj> rec_objs;
+  bool rec_objs_built = false;
+  std::vector<ElemBase> ElemBases(const llvm::Value *ptr) {
+    std::vector<ElemBase> out;
+    auto objAt = [&](const llvm::Value *frame, int64_t a, const llvm::Value *x,
+                     std::vector<const llvm::Instruction *> parts) {
+      for (const RecObj &o : RecordObjects())
+        if (o.frame == frame && a >= o.at && a < o.at + int64_t(o.rec->size))
+          out.push_back({names.count(o.v) ? names[o.v] + "." : o.v->getName().str() + ".", o.rec, a - o.at, x, parts});
+    };
+    if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(ptr)) {
+      auto *sum = llvm::dyn_cast<llvm::BinaryOperator>(ip->getOperand(0));
+      if (!sum || sum->getOpcode() != llvm::Instruction::Add)
+        return out;
+      for (int swap = 0; swap < 2; ++swap) {
+        const llvm::Value *b = sum->getOperand(swap), *x = sum->getOperand(1 - swap);
+        // A global object: idx * size + A.
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(b)) {
+          objAt(nullptr, k->getSExtValue(), x, {ip, sum});
+          continue;
+        }
+        // A pointer parameter: ptrtoint p (+ C).
+        int64_t c = 0;
+        const llvm::Instruction *bi = nullptr;
+        if (auto *ba = llvm::dyn_cast<llvm::BinaryOperator>(b); ba && ba->getOpcode() == llvm::Instruction::Add)
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ba->getOperand(1))) {
+            c = k->getSExtValue();
+            bi = ba;
+            b = ba->getOperand(0);
+          }
+        auto *pt = llvm::dyn_cast<llvm::PtrToIntInst>(b);
+        auto *a = pt ? llvm::dyn_cast<llvm::Argument>(pt->getOperand(0)) : nullptr;
+        if (!a || a->getArgNo() >= param_types.size())
+          continue;
+        if (const kraftwerk::service::RecordType *rec = types->recordForType(param_types[a->getArgNo()], true)) {
+          std::vector<const llvm::Instruction *> parts{ip, sum};
+          if (bi)
+            parts.push_back(bi);
+          out.push_back({names[a] + "->", rec, c, x, parts});
+        }
+      }
+      return out;
+    }
+    // A stack object: gep(gep(frame, idx * size), C), or gep(frame, idx *
+    // size) at C = 0.
+    auto *outer = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
+    if (!outer || outer->getNumIndices() != 1 || !outer->getSourceElementType()->isIntegerTy(8))
+      return out;
+    int64_t c = 0;
+    const llvm::GetElementPtrInst *inner = outer;
+    std::vector<const llvm::Instruction *> parts{outer};
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(outer->getOperand(1))) {
+      c = k->getSExtValue();
+      inner = llvm::dyn_cast<llvm::GetElementPtrInst>(outer->getPointerOperand());
+      if (!inner || inner->getNumIndices() != 1 || !inner->getSourceElementType()->isIntegerTy(8))
+        return out;
+      parts.push_back(inner);
+    }
+    const llvm::Value *x = inner->getOperand(1);
+    if (llvm::isa<llvm::Constant>(x) || !llvm::isa<llvm::AllocaInst>(inner->getPointerOperand()))
+      return out;
+    objAt(inner->getPointerOperand(), c, x, parts);
+    return out;
+  }
   std::optional<std::string> ArrayElement(llvm::Type *t, const llvm::Value *ptr,
                                           std::vector<const llvm::Instruction *> *parts = nullptr) {
     if (!types)
       return std::nullopt;
-    auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(ptr);
-    auto *sum = ip ? llvm::dyn_cast<llvm::BinaryOperator>(ip->getOperand(0)) : nullptr;
-    if (!sum || sum->getOpcode() != llvm::Instruction::Add)
-      return std::nullopt;
     uint64_t es = DL.getTypeStoreSize(t).getFixedValue();
-    for (int swap = 0; swap < 2; ++swap) {
-      const llvm::Value *b = sum->getOperand(swap), *x = sum->getOperand(1 - swap);
-      // The base: ptrtoint p (+ C).
-      int64_t c = 0;
-      const llvm::Instruction *bi = nullptr;
-      if (auto *ba = llvm::dyn_cast<llvm::BinaryOperator>(b); ba && ba->getOpcode() == llvm::Instruction::Add)
-        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ba->getOperand(1))) {
-          c = k->getSExtValue();
-          bi = ba;
-          b = ba->getOperand(0);
-        }
-      auto *pt = llvm::dyn_cast<llvm::PtrToIntInst>(b);
-      auto *a = pt ? llvm::dyn_cast<llvm::Argument>(pt->getOperand(0)) : nullptr;
-      if (!a || a->getArgNo() >= param_types.size())
-        continue;
-      const kraftwerk::service::RecordType *rec = types->recordForType(param_types[a->getArgNo()], true);
-      if (!rec)
-        continue;
+    for (const ElemBase &eb : ElemBases(ptr)) {
+      const kraftwerk::service::RecordType *rec = eb.rec;
+      int64_t c = eb.c;
+      const llvm::Value *x = eb.x;
       // The index, scaled by the element size: idx << k, idx * size,
       // (idx << k) & mask, or idx (size 1).
       auto *xo = llvm::dyn_cast<llvm::BinaryOperator>(x);
@@ -885,13 +972,9 @@ class Printer {
           continue;
         if (rel / scale)
           *idx += " + " + std::to_string(rel / scale);
-        if (parts) {
-          parts->push_back(ip);
-          parts->push_back(sum);
-          if (bi)
-            parts->push_back(bi);
-        }
-        return names[a] + "->" + f.name + "[" + *idx + "]" + (member.empty() ? "" : "." + member);
+        if (parts)
+          parts->insert(parts->end(), eb.parts.begin(), eb.parts.end());
+        return eb.text + f.name + "[" + *idx + "]" + (member.empty() ? "" : "." + member);
       }
     }
     return std::nullopt;

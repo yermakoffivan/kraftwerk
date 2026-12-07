@@ -1,12 +1,12 @@
 // Calls through an import address table (make-pe-from-elf.py --imports
 // KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW,
-// CreateFileW,CloseHandle) whose
+// CreateFileW,CloseHandle,GetConsoleScreenBufferInfoEx) whose
 // arguments and results the pseudo C names from the Windows type library.
 // See test/Service/typed-c.test.
 
 #define MS __attribute__((ms_abi))
 
-void *__kraftwerk_iat[6] = {0};
+void *__kraftwerk_iat[7] = {0};
 
 typedef MS void *(*mutex_fn)(void *, int, const unsigned short *);
 typedef MS unsigned (*error_fn)(void);
@@ -90,4 +90,30 @@ MS void *ImageRvaToVa(unsigned char *nt, unsigned char *base, unsigned rva, void
   unsigned imports = *(unsigned *)(nt + 0x88 + 8 + 4);
   unsigned dir = *(unsigned *)(nt + 0x88 + (unsigned long long)(rva & 15) * 8);
   return base + dir + imports;
+}
+
+// Array elements at variable indexes of record objects on the stack and in
+// globals (CONSOLE_SCREEN_BUFFER_INFOEX.ColorTable at 0x20, 16 DWORDs).
+struct screen_info {
+  unsigned size;
+  short sx, sy, cx, cy;
+  unsigned short attr;
+  short l, t, r, b, mx, my;
+  unsigned short popup;
+  int fullscreen;
+  unsigned colors[16];
+};
+typedef MS int (*screen_fn)(void *, struct screen_info *);
+struct screen_info g_screen;
+
+MS unsigned local_color(void *h, unsigned i) {
+  struct screen_info info;
+  info.size = sizeof info;
+  ((screen_fn)__kraftwerk_iat[6])(h, &info);
+  return info.colors[i & 15];
+}
+
+MS unsigned global_color(void *h, unsigned i) {
+  ((screen_fn)__kraftwerk_iat[6])(h, &g_screen);
+  return g_screen.colors[i & 15];
 }

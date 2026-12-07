@@ -2327,6 +2327,12 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
           gv->setMetadata("kraftwerk.struct",
                           llvm::MDNode::get(m.getContext(),
                                             {llvm::MDString::get(m.getContext(), first)}));
+          // The record and the address, for elements at variable indexes.
+          gv->setMetadata("kraftwerk.record",
+                          llvm::MDNode::get(m.getContext(),
+                                            {llvm::MDString::get(m.getContext(), rec->name),
+                                             llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                                                 llvm::Type::getInt64Ty(m.getContext()), *addr))}));
         }
         globals.push_back({*addr, rec, gv});
       }
@@ -2394,6 +2400,10 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
           i.setMetadata("kraftwerk.struct",
                         llvm::MDNode::get(m.getContext(),
                                           {llvm::MDString::get(m.getContext(), first)}));
+          // The record, for elements at variable indexes.
+          i.setMetadata("kraftwerk.record",
+                        llvm::MDNode::get(m.getContext(),
+                                          {llvm::MDString::get(m.getContext(), o.rec->name)}));
           markFirstFieldAccesses(&i, *o.rec);
         } else if (!field.empty()) {
           i.setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));

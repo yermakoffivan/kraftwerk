@@ -12,7 +12,7 @@
 # nested records and array elements (constant and variable index) print as
 # C member accesses.
 # RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/typed-c.c -o %t.elf
-# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW,CreateFileW,CloseHandle
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW,CreateFileW,CloseHandle,GetConsoleScreenBufferInfoEx
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"already_running","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ERR
 # ERR: #include <windows.h>
 # ERR: CreateMutexW(NULL, TRUE, L"kw-once");
@@ -86,3 +86,12 @@
 # RUN: clang --target=x86_64-windows-msvc -fsyntax-only -Wno-int-conversion -Werror %t.nt.c
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"map_it","view":"c","self_contained":true}' | grep -v '^;' > %t.mmap.c
 # RUN: clang --target=x86_64-linux-gnu -fsyntax-only -Wno-int-conversion -Werror %t.mmap.c
+
+# Array elements at variable indexes of record objects on the stack and in
+# globals.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"local_color","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=STACKIDX
+# STACKIDX: GetConsoleScreenBufferInfoEx(rcx, &[[O:[A-Za-z_0-9]+]]);
+# STACKIDX: return (uint64_t)[[O]].ColorTable[rdx & 0xf];
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"global_color","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=GLOBALIDX
+# GLOBALIDX: GetConsoleScreenBufferInfoEx(rcx, &[[G:_CONSOLE_SCREEN_BUFFER_INFOEX_[0-9A-F]+]]);
+# GLOBALIDX: return (uint64_t)[[G]].ColorTable[rdx & 0xf];
