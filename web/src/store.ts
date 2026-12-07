@@ -154,7 +154,7 @@ let state: State = {
   future: [],
   liftOptions: savedLiftOptions ?? { abi: '', resolve: true, mba: false, optimize: true, optLevel: 2, returns: 'rax', calleeArity: true, snapshot: false },
   lift: null,
-  outputTab: 'llvmOpt',
+  outputTab: 'c',
   theme: savedTheme,
   cve: null,
   cveMarks: new Map(),
@@ -404,7 +404,11 @@ export async function liftCurrent(force = false) {
   const key = liftKey(addr, s.liftOptions);
   const options = { ...s.liftOptions };
   if (!force && liftCache.has(key)) {
-    setState({ lift: { key, addr, running: false, elapsed: 0, result: liftCache.get(key), options } });
+    const cached = liftCache.get(key)!;
+    const patch: Partial<State> = { lift: { key, addr, running: false, elapsed: 0, result: cached, options } };
+    if (cached.ok && state.outputTab === 'diag') patch.outputTab = 'c';
+    else if (!cached.ok) patch.outputTab = 'diag';
+    setState(patch);
     return;
   }
   const running = runningJobs.get(key);
@@ -434,10 +438,14 @@ async function pollJob(key: string, addr: bigint, job: string, options: LiftOpti
       if (r.done) {
         runningJobs.delete(key);
         if ((r as LiftResult).ok !== undefined) liftCache.set(key, r as LiftResult);
-        if (state.lift?.key === key)
-          setState({ lift: { key, addr, job, running: false, elapsed: (r as LiftResult).seconds, result: r as LiftResult, options } });
+        if (state.lift?.key === key) {
+          const ok = (r as LiftResult).ok;
+          const patch: Partial<State> = { lift: { key, addr, job, running: false, elapsed: (r as LiftResult).seconds, result: r as LiftResult, options } };
+          if (!ok) patch.outputTab = 'diag';
+          else if (state.outputTab === 'diag') patch.outputTab = 'c';
+          setState(patch);
+        }
         refreshSummaries();
-        if (state.lift?.key === key && !(r as LiftResult).ok) setState({ outputTab: 'diag' });
         return;
       }
       if (state.lift?.key === key)

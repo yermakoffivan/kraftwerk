@@ -31,7 +31,7 @@ using namespace kraftwerk::mba;
 
 namespace {
 
-bool isTreeOp(Operation *op) {
+bool isTreeOp(Operation *op, bool allowShr = false) {
   if (!op || op->getNumResults() != 1)
     return false;
   auto t = dyn_cast<IntegerType>(op->getResult(0).getType());
@@ -41,8 +41,11 @@ bool isTreeOp(Operation *op) {
           arith::OrIOp, arith::XOrIOp>(op))
     return true;
   // Shifts only by an in-range constant (LLVM shifts by >= width are
-  // poison, SiMBA's are not).
-  if (isa<arith::ShLIOp, arith::ShRUIOp>(op)) {
+  // poison, SiMBA's are not). Right shifts are abstracted into opaque
+  // variables by SiMBA, so SimplifyMBAPass treats them as leaves directly
+  // (CSE already merges identical shifts) and only TestLinearMBAPass walks
+  // through them to match un-CSE'd shifts.
+  if (isa<arith::ShLIOp>(op) || (allowShr && isa<arith::ShRUIOp>(op))) {
     APInt c;
     return matchPattern(op->getOperand(1), m_ConstantInt(&c)) &&
            c.ult(t.getWidth());
@@ -52,8 +55,9 @@ bool isTreeOp(Operation *op) {
 
 class Converter {
 public:
-  Converter(unsigned width, unsigned maxNodes)
-      : b(width), maxNodes(maxNodes) {}
+  Converter(unsigned width, unsigned maxNodes, unsigned maxVars = 10,
+            bool allowShr = false)
+      : b(width), maxNodes(maxNodes), maxVars(maxVars), allowShr(allowShr) {}
 
   /// The expression computed by `v`, or a null Expr if it is too large.
   /// Arithmetic under a bitwise operator is a leaf (abstraction): each
@@ -66,7 +70,7 @@ public:
     if (matchPattern(v, m_ConstantInt(&c)))
       return b.constant(c);
     Operation *op = v.getDefiningOp();
-    if (!isTreeOp(op))
+    if (!isTreeOp(op, allowShr))
       return leaf(v);
     bool bitwiseOp =
         isa<arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::ShRUIOp>(op);
@@ -87,6 +91,7 @@ public:
           if (!inner)
             return {};
           bitwise = true;
+          bitwiseConstOrNot = true;
           return b.bitNot(inner);
         }
     }
@@ -105,24 +110,45 @@ public:
     if (isa<arith::AddIOp>(op)) { arith_ = true; return b.add(x, y); }
     if (isa<arith::SubIOp>(op)) { arith_ = true; return b.sub(x, y); }
     if (isa<arith::MulIOp>(op)) { arith_ = true; return b.mul(x, y); }
-    if (isa<arith::AndIOp>(op)) { bitwise = true; return b.bitAnd(x, y); }
-    if (isa<arith::OrIOp>(op)) { bitwise = true; return b.bitOr(x, y); }
-    if (isa<arith::XOrIOp>(op)) { bitwise = true; return b.bitXor(x, y); }
-    if (isa<arith::ShRUIOp>(op)) { bitwise = true; return b.lshr(x, y); }
+    if (isa<arith::AndIOp, arith::OrIOp, arith::XOrIOp>(op)) {
+      bitwise = true;
+      if (x.kind() == simba::Kind::Constant ||
+          y.kind() == simba::Kind::Constant)
+        bitwiseConstOrNot = true;
+      if (isa<arith::AndIOp>(op)) return b.bitAnd(x, y);
+      if (isa<arith::OrIOp>(op)) return b.bitOr(x, y);
+      return b.bitXor(x, y);
+    }
+    // SiMBA abstracts right shifts into fresh opaque variables, so ShRUIOp
+    // alone is not a bitwise interaction with arithmetic.
+    if (isa<arith::ShRUIOp>(op)) {
+      if (++opaqueShifts + leaves.size() > maxVars)
+        return {};
+      return b.lshr(x, y);
+    }
     return leaf(v);
   }
 
   simba::Expr leaf(Value v) {
     auto [it, inserted] = vars.try_emplace(v, leaves.size());
-    if (inserted)
+    if (inserted) {
+      if (leaves.size() >= maxVars)
+        return {};
       leaves.push_back(v);
+    } else {
+      repeatedVar = true;
+    }
     return b.variable(it->second);
   }
 
   simba::ExprBuilder b;
   unsigned maxNodes;
+  unsigned maxVars;
+  bool allowShr;
   unsigned nodes = 0;
+  unsigned opaqueShifts = 0;
   bool arith_ = false, bitwise = false;
+  bool repeatedVar = false, bitwiseConstOrNot = false;
   llvm::SmallPtrSet<Operation *, 16> ops; // distinct ops of the slice
   llvm::DenseMap<Value, unsigned> vars;
   SmallVector<Value> leaves;
@@ -315,9 +341,13 @@ struct SimplifyMBAPass
       if (op->use_empty())
         continue;
       auto t = cast<IntegerType>(op->getResult(0).getType());
-      Converter conv(t.getWidth(), opts.maxNodes);
+      Converter conv(t.getWidth(), opts.maxNodes, opts.maxVars);
       simba::Expr e = conv.convert(op->getResult(0));
       if (!e || !conv.arith_ || !conv.bitwise)
+        continue;
+      // Read-once expressions without bitwise NOT or constant-operand bitwise
+      // ops cannot have any arithmetic-bitwise cancellation.
+      if (!conv.repeatedVar && !conv.bitwiseConstOrNot)
         continue;
       unsigned before = countNodes(e);
       if (before < opts.minNodes)
@@ -492,7 +522,7 @@ struct TestLinearMBAPass
       auto t = dyn_cast<IntegerType>(ret.getOperand(0).getType());
       if (!t)
         return;
-      Converter conv(t.getWidth(), 1000);
+      Converter conv(t.getWidth(), 1000, 100, /*allowShr=*/true);
       simba::Expr a = conv.convert(ret.getOperand(0));
       simba::Expr b = conv.convert(ret.getOperand(1));
       auto v = simba::decideLinearEquivalence(a, b);

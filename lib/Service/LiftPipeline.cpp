@@ -82,6 +82,9 @@ namespace {
 
 constexpr const char *kTriple = "x86_64-unknown-linux-gnu";
 constexpr const char *kCpu = "x86-64-v3";
+// x86-64-v3 includes SSE4.2/AVX2/BMI/FMA but not AES-NI/PCLMUL/SHA; enable
+// them so lifted x86 intrinsics (llvm.x86.aesni.*, etc.) always select.
+constexpr const char *kFeatures = "+aes,+pclmul,+sha";
 
 std::optional<uint64_t> addrOfLoc(Location loc) {
   if (auto nl = dyn_cast<NameLoc>(loc)) {
@@ -251,7 +254,7 @@ std::unique_ptr<llvm::TargetMachine> makeTargetMachine() {
   llvm::TargetOptions to;
   to.MCOptions.OutputAsmVariant = 1; // Intel syntax
   std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
-      triple, kCpu, "", to, llvm::Reloc::PIC_, std::nullopt,
+      triple, kCpu, kFeatures, to, llvm::Reloc::PIC_, std::nullopt,
       llvm::CodeGenOptLevel::Default));
   return tm;
 }

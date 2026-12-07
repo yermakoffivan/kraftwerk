@@ -628,6 +628,58 @@ std::unique_ptr<llvm::TargetMachine> patchTargetMachine() {
       llvm::CodeGenOptLevel::Default));
 }
 
+/// Enable non-AVX ISA extensions on functions that call target intrinsics
+/// (e.g. llvm.x86.aesni.*, llvm.x86.sse42.*) so baseline x86-64 selection does
+/// not abort while still keeping AVX/YMM disabled.
+void addIntrinsicTargetFeatures(llvm::Module &m) {
+  for (llvm::Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    bool needAes = false, needSse42 = false, needPclmul = false, needSha = false;
+    for (llvm::BasicBlock &bb : f) {
+      for (llvm::Instruction &i : bb) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&i);
+        if (!call)
+          continue;
+        llvm::Function *callee = call->getCalledFunction();
+        if (!callee)
+          continue;
+        llvm::StringRef n = callee->getName();
+        if (n.starts_with("llvm.x86.aesni."))
+          needAes = true;
+        else if (n.starts_with("llvm.x86.sse42."))
+          needSse42 = true;
+        else if (n.starts_with("llvm.x86.pclmul"))
+          needPclmul = true;
+        else if (n.starts_with("llvm.x86.sha"))
+          needSha = true;
+      }
+    }
+    if (!needAes && !needSse42 && !needPclmul && !needSha)
+      continue;
+    std::string feats;
+    auto add = [&](const char *s) {
+      if (!feats.empty())
+        feats += ',';
+      feats += s;
+    };
+    if (needAes)
+      add("+aes");
+    if (needSse42)
+      add("+sse4.2");
+    if (needPclmul)
+      add("+pclmul");
+    if (needSha)
+      add("+sha");
+    if (f.hasFnAttribute("target-features")) {
+      std::string prev = f.getFnAttribute("target-features").getValueAsString().str();
+      if (!prev.empty())
+        feats = prev + "," + feats;
+    }
+    f.addFnAttr("target-features", feats);
+  }
+}
+
 void optimize(llvm::Module &m, llvm::TargetMachine &tm) {
   llvm::LoopAnalysisManager lam;
   llvm::FunctionAnalysisManager fam;
@@ -928,6 +980,7 @@ bool buildModule(Session &session, const PatchOptions &opts, uint64_t base,
   rebaseConstants(m, base, imageSize);
   defineIntrinsics(m);
   lowerWideDivisions(m);
+  addIntrinsicTargetFeatures(m);
   m.setModuleInlineAsm(runtimeAsm(out.lifted, opts.stackGapKB * 1024));
   {
     std::string v;

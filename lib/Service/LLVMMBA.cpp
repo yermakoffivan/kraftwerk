@@ -733,6 +733,7 @@ struct SimbaCone {
   std::vector<llvm::Value *> leaves;
   unsigned nodes = 0;
   bool arith = false, bitwise = false;
+  bool repeatedVar = false, bitwiseConstOrNot = false;
 };
 
 std::optional<simba::Expr> toSimba(simba::ExprBuilder &b, llvm::Value *v,
@@ -771,6 +772,7 @@ std::optional<simba::Expr> toSimba(simba::ExprBuilder &b, llvm::Value *v,
           if (!x)
             return std::nullopt;
           sc.bitwise = true;
+          sc.bitwiseConstOrNot = true;
           return b.bitNot(*x);
         }
       auto x = sub(0), y = x ? sub(1) : std::nullopt;
@@ -780,9 +782,16 @@ std::optional<simba::Expr> toSimba(simba::ExprBuilder &b, llvm::Value *v,
       case llvm::Instruction::Add: sc.arith = true; return b.add(*x, *y);
       case llvm::Instruction::Sub: sc.arith = true; return b.sub(*x, *y);
       case llvm::Instruction::Mul: sc.arith = true; return b.mul(*x, *y);
-      case llvm::Instruction::And: sc.bitwise = true; return b.bitAnd(*x, *y);
-      case llvm::Instruction::Or: sc.bitwise = true; return b.bitOr(*x, *y);
-      default: sc.bitwise = true; return b.bitXor(*x, *y);
+      case llvm::Instruction::And:
+      case llvm::Instruction::Or:
+      case llvm::Instruction::Xor:
+        sc.bitwise = true;
+        if (x->kind() == simba::Kind::Constant ||
+            y->kind() == simba::Kind::Constant)
+          sc.bitwiseConstOrNot = true;
+        if (op == llvm::Instruction::And) return b.bitAnd(*x, *y);
+        if (op == llvm::Instruction::Or) return b.bitOr(*x, *y);
+        return b.bitXor(*x, *y);
       }
     }
     // x << k is x * 2^k modulo 2^w. Shift nodes are not passed on: SiMBA
@@ -804,8 +813,13 @@ std::optional<simba::Expr> toSimba(simba::ExprBuilder &b, llvm::Value *v,
   if (v->getType() != ty)
     return std::nullopt;
   auto [it, fresh] = vars.try_emplace(v, sc.leaves.size());
-  if (fresh)
+  if (fresh) {
+    if (sc.leaves.size() >= 10)
+      return std::nullopt;
     sc.leaves.push_back(v);
+  } else {
+    sc.repeatedVar = true;
+  }
   return b.variable(it->second);
 }
 
@@ -945,6 +959,7 @@ llvm::Value *simbaReplace(llvm::Instruction *root, unsigned &ops,
   llvm::DenseMap<llvm::Value *, unsigned> vars;
   auto e = toSimba(b, root, ty, sc, vars, true);
   if (!e || !sc.arith || !sc.bitwise || sc.leaves.empty() ||
+      (!sc.repeatedVar && !sc.bitwiseConstOrNot) ||
       countSimbaNodes(*e) < 6)
     return nullptr;
   simba::Result r = simba::simplify(*e);

@@ -68,3 +68,47 @@ func.func @nonlinear64(%x: i64, %y: i64) -> i64 {
   %r = arith.addi %p, %q : i64
   return %r : i64
 }
+
+// -----
+
+// Many-variable hash mixing (CityHash-style sums of rotates): must be skipped
+// immediately without hitting O(2^V) truth-table blowup.
+// CHECK-LABEL: @hash_many_vars
+// CHECK: arith.addi
+func.func @hash_many_vars(%a0: i64, %a1: i64, %a2: i64, %a3: i64,
+                          %a4: i64, %a5: i64, %a6: i64, %a7: i64,
+                          %a8: i64, %a9: i64, %a10: i64, %a11: i64,
+                          %a12: i64, %a13: i64) -> i64 {
+  %o0 = arith.ori %a0, %a1 : i64
+  %o1 = arith.ori %a2, %a3 : i64
+  %o2 = arith.ori %a4, %a5 : i64
+  %o3 = arith.ori %a6, %a7 : i64
+  %o4 = arith.ori %a8, %a9 : i64
+  %o5 = arith.ori %a10, %a11 : i64
+  %o6 = arith.ori %a12, %a13 : i64
+  %s0 = arith.addi %o0, %o1 : i64
+  %s1 = arith.addi %s0, %o2 : i64
+  %s2 = arith.addi %s1, %o3 : i64
+  %s3 = arith.addi %s2, %o4 : i64
+  %s4 = arith.addi %s3, %o5 : i64
+  %s5 = arith.addi %s4, %o6 : i64
+  %s6 = arith.addi %s5, %a0 : i64
+  return %s6 : i64
+}
+
+// -----
+
+// Shift-xor-mul hash mixer (x0 * (((x1 ^ x2) >> 47) ^ x1 ^ x2)): right shift
+// is a leaf, making the slice read-once so the 16-bit general route is not
+// invoked.
+// CHECK-LABEL: @hash_shift_xor_mul
+// CHECK: arith.shrui
+// CHECK: arith.muli
+func.func @hash_shift_xor_mul(%x0: i64, %x1: i64, %x2: i64) -> i64 {
+  %c47 = arith.constant 47 : i64
+  %x = arith.xori %x1, %x2 : i64
+  %s = arith.shrui %x, %c47 : i64
+  %y = arith.xori %s, %x : i64
+  %r = arith.muli %x0, %y : i64
+  return %r : i64
+}

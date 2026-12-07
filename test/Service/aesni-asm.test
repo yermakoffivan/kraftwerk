@@ -1,0 +1,18 @@
+# Regression test: reassembling lifted functions containing x86 AES-NI and
+# SSE4.2 intrinsics must select cleanly (not abort with Cannot select).
+# RUN: clang -O2 -maes -msse4.2 -fno-stack-protector -shared -fPIC %S/../Inputs/aesni.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"aesni_encrypt","view":"asm","abi":"sysv"}' | FileCheck %s --check-prefix=ENC
+# ENC: aesni_encrypt:
+# ENC: aesenc
+# ENC: aesenclast
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"aesni_decrypt","view":"asm","abi":"sysv"}' | FileCheck %s --check-prefix=DEC
+# DEC: aesni_decrypt:
+# DEC: aesimc
+# DEC: aesdec
+# DEC: aesdeclast
+# DEC: aeskeygenassist
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"sse42_cmp","view":"asm","abi":"sysv"}' | FileCheck %s --check-prefix=SSE42
+# SSE42: sse42_cmp:
+# SSE42: pcmpistri

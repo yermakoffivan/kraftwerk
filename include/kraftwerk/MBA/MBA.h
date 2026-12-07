@@ -26,6 +26,8 @@ struct SimplifyOptions {
   unsigned minNodes = 5;
   /// Largest expression handed to SiMBA.
   unsigned maxNodes = 400;
+  /// Most distinct variables handed to SiMBA (truth-table cost is O(2^V)).
+  unsigned maxVars = 10;
 };
 
 struct SimplifyStats {
