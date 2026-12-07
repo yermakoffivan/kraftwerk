@@ -43,3 +43,15 @@ MS int touch(const unsigned short *path) {
     return 0;
   return ((close_fn)__kraftwerk_iat[5])(h);
 }
+
+// One variable from two functions (a phi): typed and named once.
+MS int either(const unsigned short *a, int which) {
+  void *h;
+  if (which) {
+    h = ((create_fn)__kraftwerk_iat[4])(a, 0x80000000u, 1, 0, 3, 0x80, 0);
+  } else {
+    h = ((mutex_fn)__kraftwerk_iat[0])(0, 0, a);
+    __asm__ volatile("" : "+r"(h)); // keeps clang from merging the calls
+  }
+  return ((close_fn)__kraftwerk_iat[5])(h);
+}

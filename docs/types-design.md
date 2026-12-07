@@ -232,8 +232,19 @@ reads them as unsigned (lshr, udiv, urem, unsigned compares); a zext of an
 `int` prints through the unsigned type, a returned pointer variable through
 a cast. A value passed as one parameter name only is named after it
 (`HANDLE hObject = CreateFileW(...)`); pointer variables compare with
-`NULL` and a `HANDLE` with `INVALID_HANDLE_VALUE`. Still open: propagation
-through phis, loads and stores (struct fields, locals), types of
+`NULL` and a `HANDLE` with `INVALID_HANDLE_VALUE`.
+
+Values that are one variable share their evidence and their type: a phi or
+select and its operands, a no-op cast and its source, a stack local and the
+values stored to and loaded from it (the local is declared with the type
+and named after the parameter; this path has no test yet: the lifter keeps
+such values in registers around typed calls). A typed value whose only use
+is a phi of another block is computed into the phi's variable (no copy;
+not when the phi is read in that block, by another phi of its block, or
+around a loop). The lift pipeline turns off SimplifyCFG's common-code
+sinking (`simplifycfg-sink-common`, process-wide): it merged the import
+calls of two branches into one call through a phi of the IAT slots, which
+no prototype matches. Still open: struct field types (loads), types of
 non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
 the self-contained option.
 

@@ -44,6 +44,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/Passes.h"
 
+#include "llvm/Support/CommandLine.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
@@ -265,10 +266,26 @@ std::unique_ptr<llvm::TargetMachine> makeTargetMachine(std::string &err) {
 /// lift views show the program's own loops; vectors and unrolled copies the
 /// binary does not have would only mislead (Kraftwerk's mach vectorizer,
 /// which recognizes SIMD the binary does use, is separate).
+/// SimplifyCFG's sinking of common instructions off: it merges the calls of
+/// two branches into one through a phi of their targets (two imports become
+/// one call no prototype matches) and leaves `_sink` temporaries in the
+/// pseudo C. A process-wide LLVM option, set before the first lift.
+static void disableCommonSinking() {
+  static const bool done = [] {
+    auto &opts = llvm::cl::getRegisteredOptions();
+    auto it = opts.find("simplifycfg-sink-common");
+    if (it != opts.end())
+      static_cast<llvm::cl::opt<bool> *>(it->second)->setValue(false);
+    return true;
+  }();
+  (void)done;
+}
+
 void optimizeModule(llvm::Module &m, llvm::TargetMachine &tm, unsigned level,
                     bool readable = true) {
   if (level == 0)
     return;
+  disableCommonSinking();
   llvm::LoopAnalysisManager lam;
   llvm::FunctionAnalysisManager fam;
   llvm::CGSCCAnalysisManager cgam;

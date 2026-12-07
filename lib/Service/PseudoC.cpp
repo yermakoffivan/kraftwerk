@@ -1196,6 +1196,52 @@ class Printer {
   // InferTypes); VarType is the declared type of a printed value.
   std::map<const llvm::Value *, std::string> var_types, name_hints;
   std::set<const llvm::Value *> signed_vars, pointer_vars;
+  std::map<const void *, std::string> local_types;
+  // Kraftwerk: a typed value whose only use is a phi of another block,
+  // printed as that phi's variable (no copy on the edge).
+  std::map<const llvm::Value *, const llvm::PHINode *> coalesced;
+  void Coalesce() {
+    auto reaches = [](const llvm::BasicBlock *from, const llvm::BasicBlock *to) {
+      std::vector<const llvm::BasicBlock *> work{from};
+      std::set<const llvm::BasicBlock *> seen;
+      while (!work.empty()) {
+        const llvm::BasicBlock *b = work.back();
+        work.pop_back();
+        if (b == to)
+          return true;
+        if (seen.insert(b).second)
+          for (const llvm::BasicBlock *n : llvm::successors(b))
+            work.push_back(n);
+      }
+      return false;
+    };
+    for (auto &bb : F)
+      for (auto &phi : bb.phis()) {
+        if (!var_types.count(&phi) || !live.count(&phi) || IVOf(&phi))
+          continue;
+        // No phi of the block reads it (the copies stay parallel).
+        bool readByPhi = false;
+        for (const llvm::User *u : phi.users())
+          readByPhi |= llvm::isa<llvm::PHINode>(u) && llvm::cast<llvm::PHINode>(u)->getParent() == &bb;
+        if (readByPhi)
+          continue;
+        for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
+          auto *v = llvm::dyn_cast<llvm::Instruction>(phi.getIncomingValue(k));
+          const llvm::BasicBlock *from = phi.getIncomingBlock(k);
+          if (!v || llvm::isa<llvm::PHINode>(v) || !v->hasOneUse() || v->getParent() != from ||
+              folded.count(v) || !live.count(v) || var_types.count(v) == 0 ||
+              var_types[v] != var_types[&phi] || coalesced.count(v))
+            continue;
+          bool readThere = false;
+          for (const llvm::User *u : phi.users())
+            if (auto *ui = llvm::dyn_cast<llvm::Instruction>(u))
+              readThere |= ui->getParent() == from;
+          if (readThere || reaches(&bb, from))
+            continue;
+          coalesced[v] = &phi;
+        }
+      }
+  }
   void InferTypes();
   std::string VarType(const llvm::Value *v) const {
     auto it = var_types.find(v);
@@ -1554,52 +1600,141 @@ void Printer::InferTypes() {
     }
     return true;
   };
+  // Values that are one variable: a phi or select and its operands, a no-op
+  // cast and its source, a stack local and the values stored to and loaded
+  // from it (keys: values, or the Local).
+  std::map<const void *, const void *> parent;
+  std::function<const void *(const void *)> find = [&](const void *k) -> const void * {
+    auto it = parent.find(k);
+    if (it == parent.end() || it->second == k)
+      return parent[k] = k;
+    return it->second = find(it->second);
+  };
+  auto unite = [&](const void *a, const void *b) { parent[find(a)] = find(b); };
+  std::set<const llvm::Instruction *> members;
+  for (auto &bb : F)
+    for (auto &i : bb) {
+      if (folded.count(&i) && !llvm::isa<llvm::CastInst>(i))
+        continue;
+      auto join = [&](const llvm::Value *o) {
+        if (auto *oi = llvm::dyn_cast<llvm::Instruction>(o)) {
+          unite(&i, oi);
+          members.insert(oi);
+          members.insert(&i);
+        }
+      };
+      if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&i)) {
+        for (const llvm::Value *o : phi->incoming_values())
+          join(o);
+      } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(&i)) {
+        join(sel->getTrueValue());
+        join(sel->getFalseValue());
+      } else if (auto *c = llvm::dyn_cast<llvm::CastInst>(&i)) {
+        if (c->isNoopCast(DL))
+          join(c->getOperand(0));
+      } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&i)) {
+        if (const Local *l = LocalAt(ld->getPointerOperand()); l && l->type == ld->getType()) {
+          unite(&i, l);
+          members.insert(&i);
+        }
+      } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i)) {
+        const Local *l = LocalAt(st->getPointerOperand());
+        auto *vi = llvm::dyn_cast<llvm::Instruction>(st->getValueOperand());
+        if (l && vi && l->type == vi->getType()) {
+          unite(vi, l);
+          members.insert(vi);
+        }
+      }
+    }
+  for (auto &[v, x] : ev)
+    if (auto *vi = llvm::dyn_cast<llvm::Instruction>(v))
+      members.insert(vi);
+  // The evidence of each group.
+  std::map<const void *, Evidence> group;
   for (auto &[v, x] : ev) {
+    Evidence &g = group[find(v)];
+    if (!x.def.empty()) {
+      if (!g.def.empty() && g.def != x.def)
+        g.def = "\x01";  // results of different types: none
+      else if (g.def.empty())
+        g.def = x.def, g.defType = x.defType;
+    }
+    g.use.insert(x.use.begin(), x.use.end());
+    if (x.useType)
+      g.useType = x.useType;
+    g.names.insert(x.names.begin(), x.names.end());
+  }
+  auto signedOk = [](const llvm::Value *v) {
+    for (const llvm::User *u : v->users()) {
+      if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(u)) {
+        if (b->getOpcode() == llvm::Instruction::LShr || b->getOpcode() == llvm::Instruction::UDiv ||
+            b->getOpcode() == llvm::Instruction::URem)
+          return false;
+      } else if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(u)) {
+        if (cmp->isUnsigned())
+          return false;
+      } else if (llvm::isa<llvm::UIToFPInst>(u) || llvm::isa<llvm::IntrinsicInst>(u)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  std::map<const void *, std::vector<const llvm::Instruction *>> byGroup;
+  for (const llvm::Instruction *m : members)
+    byGroup[find(m)].push_back(m);
+  for (auto &[root, x] : group) {
+    std::vector<const llvm::Instruction *> &ms = byGroup[root];
+    if (x.names.size() == 1)
+      for (const llvm::Instruction *m : ms)
+        name_hints[m] = *x.names.begin();
     std::string t;
     const llvm::json::Value *jt = nullptr;
-    if (!x.def.empty()) {
+    if (!x.def.empty() && x.def != "\x01") {
       t = x.def;
       jt = x.defType;
-    } else if (x.use.size() == 1) {
+    } else if (x.def.empty() && x.use.size() == 1) {
       t = *x.use.begin();
       jt = x.useType;
     }
-    if (x.names.size() == 1 && !llvm::isa<llvm::Argument>(v))
-      name_hints[v] = *x.names.begin();
     if (t.empty() || !jt)
       continue;
     // A name only ("HANDLE", "DWORD", "int"): a declaration list stays C.
-    bool ident = !t.empty() && (std::isalpha((unsigned char)t[0]) || t[0] == '_');
+    bool ident = std::isalpha((unsigned char)t[0]) || t[0] == '_';
     for (char ch : t)
       ident = ident && (std::isalnum((unsigned char)ch) || ch == '_' || ch == ' ');
     if (!ident || t == "void")
       continue;
     auto lay = lib->layout(*jt);
-    unsigned w = Width(v->getType());
-    if (lay.size * 8 != w || !(lay.cls == lay.Int || lay.cls == lay.Pointer))
+    if (!(lay.cls == lay.Int || lay.cls == lay.Pointer))
       continue;
-    if (lay.cls == lay.Pointer && !arithmeticFree(v, arithmeticFree, 0))
-      continue;
-    // A signed type: no use may read it as unsigned (a zext prints through
-    // the unsigned type).
-    if (lay.cls == lay.Int && lay.isSigned) {
-      bool ok = true;
-      for (const llvm::User *u : v->users()) {
-        if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(u))
-          ok &= b->getOpcode() != llvm::Instruction::LShr && b->getOpcode() != llvm::Instruction::UDiv &&
-                b->getOpcode() != llvm::Instruction::URem;
-        else if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(u))
-          ok &= !cmp->isUnsigned();
-        else if (llvm::isa<llvm::UIToFPInst>(u) || llvm::isa<llvm::IntrinsicInst>(u))
-          ok = false;
-      }
-      if (!ok)
-        continue;
-      signed_vars.insert(v);
+    // Every member: the type's size; a pointer never in arithmetic; a signed
+    // type never read as unsigned (a zext prints through the unsigned type).
+    bool ok = !ms.empty();
+    for (const llvm::Instruction *m : ms) {
+      ok &= lay.size * 8 == Width(m->getType());
+      if (lay.cls == lay.Pointer)
+        ok &= arithmeticFree(m, arithmeticFree, 0);
+      if (lay.cls == lay.Int && lay.isSigned)
+        ok &= signedOk(m);
     }
-    if (lay.cls == lay.Pointer)
-      pointer_vars.insert(v);
-    var_types[v] = t;
+    if (!ok)
+      continue;
+    for (const llvm::Instruction *m : ms) {
+      if (lay.cls == lay.Int && lay.isSigned)
+        signed_vars.insert(m);
+      if (lay.cls == lay.Pointer)
+        pointer_vars.insert(m);
+      var_types[m] = t;
+    }
+    // A local of the group: typed, and named after the parameter.
+    for (auto &[off, l] : locals)
+      if (find(&l) == root && !l.mixed && l.loaded) {
+        local_types[&l] = t;
+        if (x.names.size() == 1 && !taken.count(*x.names.begin())) {
+          l.name = *x.names.begin();
+          taken.insert(l.name);
+        }
+      }
   }
 }
 
@@ -2494,6 +2629,7 @@ std::string Printer::Print() {
     }
   }
   InferTypes();
+  Coalesce();
   // every printed value's name, up front: an edge may assign a phi of a later
   // block. In a function with several blocks they are declared at the top
   // (C99 has no declaration right after a label).
@@ -2523,12 +2659,16 @@ std::string Printer::Print() {
       }
       if (StructName(&i))
         continue;  // printed by name
+      if (coalesced.count(&i))
+        continue;  // Kraftwerk: the phi's variable (named below)
       if (!names.count(&i))  // (induction variables are named already)
         names[&i] = NewName(&i);
       const std::string t = VarType(&i);
       decls[t.empty() ? "UNSUPPORTED_TYPE" : t].push_back(names[&i]);
     }
   }
+  for (auto &[v, phi] : coalesced)
+    names[v] = names[phi];
   std::map<const llvm::BasicBlock *, std::string> label;
   {
     int n = 0;
@@ -2600,6 +2740,8 @@ std::string Printer::Print() {
       if (v == &phi) {
         continue;  // p = p
       }
+      if (auto c = coalesced.find(v); c != coalesced.end() && c->second == &phi)
+        continue;  // Kraftwerk: computed into the phi's variable
       copies.push_back({&phi, v});
     }
     // Kraftwerk: the copies are parallel; print them in an order where no
@@ -3432,8 +3574,10 @@ std::string Printer::Print() {
   {  // Kraftwerk: its slots as locals (the read ones)
     std::map<std::string, std::vector<std::string>> byType;
     for (auto &[off, l] : locals)
-      if (!l.mixed && l.loaded)
-        byType[CType(l.type)].push_back(l.name);
+      if (!l.mixed && l.loaded) {
+        auto lt = local_types.find(&l);
+        byType[lt != local_types.end() ? lt->second : CType(l.type)].push_back(l.name);
+      }
     for (auto &[t, ns] : byType) {
       std::string line = "    " + t + " ";
       for (size_t k = 0; k < ns.size(); ++k)
