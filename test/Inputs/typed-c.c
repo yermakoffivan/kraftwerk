@@ -1,0 +1,32 @@
+// Calls through an import address table (make-pe-from-elf.py --imports
+// KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW) whose
+// arguments and results the pseudo C names from the Windows type library.
+// See test/Service/typed-c.test.
+
+#define MS __attribute__((ms_abi))
+
+void *__kraftwerk_iat[4] = {0};
+
+typedef MS void *(*mutex_fn)(void *, int, const unsigned short *);
+typedef MS unsigned (*error_fn)(void);
+typedef MS void *(*alloc_fn)(void *, unsigned long long, unsigned, unsigned);
+typedef MS int (*box_fn)(void *, const unsigned short *, const unsigned short *, unsigned);
+
+static const unsigned short kName[] = {'k', 'w', '-', 'o', 'n', 'c', 'e', 0};
+
+// A flag constant as a result comparison: ERROR_ALREADY_EXISTS.
+MS int already_running(void) {
+  ((mutex_fn)__kraftwerk_iat[0])(0, 1, kName);
+  return ((error_fn)__kraftwerk_iat[1])() == 183;
+}
+
+// Flags: MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE.
+MS void *rwx(unsigned long long size) {
+  return ((alloc_fn)__kraftwerk_iat[2])(0, size, 0x3000, 0x40);
+}
+
+// Wide strings and a flag set with a leftover bit.
+MS int ask(void) {
+  static const unsigned short text[] = {'S', 'u', 'r', 'e', '?', 0};
+  return ((box_fn)__kraftwerk_iat[3])(0, text, kName, 0x24);
+}

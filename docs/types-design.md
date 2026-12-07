@@ -210,6 +210,20 @@ of pointer constants other than 0 (SIG_IGN) are not named.
   constant set: `GENERIC_READ | GENERIC_WRITE`, `h == INVALID_HANDLE_VALUE`;
   bits outside the set stay hex.
 
+Done so far (`printPseudoC(..., types, readString)`, test
+`test/Service/typed-c.test`): calls of functions the library declares add
+their header's umbrella `#include` (`stddef.h` when `NULL` is used outside
+`windows.h`); constant arguments print through the parameter's constant set
+(flags as ORs), null pointers as `NULL`, `BOOL` constants as `TRUE`/`FALSE`,
+negative values of signed parameters in decimal (`-1`), constant char and
+wide-char pointers as literals (`L"..."`); `==`/`!=` against a call result
+with `ret_consts` is named (`GetLastError() == ERROR_ALREADY_EXISTS`);
+constants stored to struct fields with a constant set are named
+(`dwFlags = STARTF_USESHOWWINDOW`, via `kraftwerk.field` metadata). Stored
+lifts are invalidated (lift-format 2). Still open: type propagation (typed
+variable declarations such as `HANDLE h`), `p->arr[i]` and nested structs,
+the self-contained option.
+
 ## Phase 7 (later): editing
 
 - Apply a type to a function signature, a global or a stack variable

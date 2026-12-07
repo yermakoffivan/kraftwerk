@@ -1,0 +1,25 @@
+# Pseudo C with the platform type library: the called functions' headers
+# are #included, constant arguments are named through the parameter's
+# constant set (flags as ORs), null pointers are NULL, BOOL constants
+# TRUE/FALSE, constant strings literals, negative signed arguments decimal,
+# and constants compared with a result that has a constant set are named.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/typed-c.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"already_running","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ERR
+# ERR: #include <windows.h>
+# ERR: CreateMutexW(NULL, TRUE, L"kw-once");
+# ERR: GetLastError();
+# ERR: == ERROR_ALREADY_EXISTS
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"rwx","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ALLOC
+# ALLOC: VirtualAlloc(NULL, rcx, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"ask","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=BOX
+# BOX: MessageBoxW(NULL, L"Sure?", L"kw-once", MB_YESNO | MB_ICONQUESTION)
+
+# RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/argnotes.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"map_it","view":"c"}' | FileCheck %s --check-prefix=MMAP
+# MMAP: #include <stddef.h>
+# MMAP: #include <sys/mman.h>
+# MMAP: mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"open_it","view":"c"}' | FileCheck %s --check-prefix=OPEN
+# OPEN: #include <fcntl.h>
+# OPEN: open("/etc/passwd", O_RDWR | O_CREAT

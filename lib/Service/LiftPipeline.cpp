@@ -3,6 +3,7 @@
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/VM/Devirtualize.h"
 #include "kraftwerk/Support/Copyright.h"
+#include "kraftwerk/Service/ArgNotes.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/PseudoC.h"
@@ -1861,6 +1862,14 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   return true;
 }
 
+/// `kraftwerk.field` metadata on a named field address: the record and the
+/// field ("_STARTUPINFOW", "dwFlags"), for the pseudo C's constant names.
+static void markField(llvm::Instruction *i, llvm::StringRef record, llvm::StringRef field) {
+  llvm::LLVMContext &ctx = i->getContext();
+  i->setMetadata("kraftwerk.field", llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, record),
+                                                             llvm::MDString::get(ctx, field)}));
+}
+
 /// An import call with its header prototype: the parameters in declaration
 /// order from the registers or stack slots the convention assigns, as the
 /// declared types (pointers, narrow integers, float/double from the low
@@ -2299,8 +2308,10 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
                 {llvm::ConstantInt::get(llvm::Type::getInt64Ty(m.getContext()), rel)},
                 g.gv->getName() + "." + (field.empty() ? std::to_string(rel) : field),
                 i.getIterator());
-            if (!field.empty())
+            if (!field.empty()) {
               gep->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
+              markField(gep, g.rec->name, field);
+            }
             r = gep;
           }
           u.set(r);
@@ -2346,6 +2357,7 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
                                           {llvm::MDString::get(m.getContext(), first)}));
         } else if (!field.empty()) {
           i.setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
+          markField(&i, o.rec->name, field);
         }
         ++named;
         break;
@@ -2509,13 +2521,17 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
       rec = db.recordForType(paramTypes[a.getArgNo()].second.spelling, true);
     // Fields through the pointer: "rcx->dwFlags".
     std::string base = a.getName().str();
-    auto fieldName = [&](int64_t off) -> std::string {
+    auto fieldOf = [&](int64_t off) -> std::string {
       if (!rec || off < 0 || off >= int64_t(rec->size))
         return "";
       for (const RecordField &fd : rec->fields)
         if (fd.bitOffset == off * 8 && !fd.name.empty())
-          return base + "->" + fd.name;
+          return fd.name;
       return "";
+    };
+    auto fieldName = [&](int64_t off) -> std::string {
+      std::string f = fieldOf(off);
+      return f.empty() ? "" : base + "->" + f;
     };
     std::vector<llvm::PtrToIntInst *> casts;
     for (llvm::User *u : a.users())
@@ -2545,8 +2561,10 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
           std::string fname = fieldName(off);
           r = b.CreateGEP(b.getInt8Ty(), &a, b.getInt64(off), fname);
           if (!fname.empty())
-            if (auto *gi = llvm::dyn_cast<llvm::Instruction>(r))
+            if (auto *gi = llvm::dyn_cast<llvm::Instruction>(r)) {
               gi->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
+              markField(gi, rec->name, fieldOf(off));
+            }
         }
         ip->replaceAllUsesWith(r);
         ip->eraseFromParent();
@@ -3905,7 +3923,10 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                                   csig->returnsRax || csig->returnsFP
                                       ? csig->retType.spelling
                                       : "",
-                                  firsts);
+                                  firsts, &PrototypeDB::forImage(image),
+                                  [&image](uint64_t addr, unsigned unit) {
+                                    return argnotes::cString(image, addr, unit);
+                                  });
         // Win32 decorations are not C names: _f@8 (stdcall), @f@12
         // (fastcall) print as f.
         if (llvm::StringRef n = name;

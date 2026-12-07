@@ -65,6 +65,8 @@
 #include <llvm/Support/raw_ostream.h>
 #include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Service/TypeLibrary.h"
+#include "kraftwerk/Service/ArgNotes.h"
 
 #include <cctype>
 #include <cstdio>
@@ -163,6 +165,22 @@ std::string IRText(const llvm::Value *v) {
   return b == std::string::npos ? out : out.substr(b);
 }
 
+/// A C string literal ("a\n\"b\"").
+std::string CLiteral(llvm::StringRef s) {
+  std::string out = "\"";
+  for (char c : s) {
+    switch (c) {
+      case '\n': out += "\\n"; break;
+      case '\t': out += "\\t"; break;
+      case '\r': out += "\\r"; break;
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      default: out += c;
+    }
+  }
+  return out + "\"";
+}
+
 class Printer {
  public:
   Printer(llvm::Function &F) : F(F), DL(F.getParent()->getDataLayout()) {}
@@ -173,6 +191,9 @@ class Printer {
   std::string display_name; // Kraftwerk: the function's readable name
   std::vector<std::string> param_types; // Kraftwerk: prototype spellings
   std::vector<std::string> param_first_fields;
+  const kraftwerk::service::PrototypeDB *types = nullptr; // Kraftwerk: platform types
+  kraftwerk::service::StringReader read_string;
+  bool uses_null = false;
   // Kraftwerk: induction variables of loops (header -> IV), detected before
   // naming; disabled_ivs are headers a goto reaches (the for's init and
   // step would be skipped): printPseudoC prints again without them.
@@ -836,6 +857,80 @@ class Printer {
       return std::nullopt;
     return v->getName().str();
   }
+  // Kraftwerk: the platform types' entry of a call's function ("kernel32.dll!
+  // Sleep", "__imp_Sleep", "_Sleep@4" -> Sleep); null if none.
+  const llvm::json::Object *LibFunc(const llvm::CallBase *c) const {
+    const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+    const llvm::Function *f = Callee(c);
+    if (!lib || !f)
+      return nullptr;
+    llvm::StringRef plain = f->getName();
+    if (plain.contains('!'))
+      plain = plain.rsplit('!').second;
+    plain.consume_front("__imp_");
+    const llvm::json::Object *e = lib->entry(kraftwerk::service::TypeLibrary::Func, plain);
+    if (!e && (plain.starts_with("_") || plain.starts_with("@")) && plain.contains('@'))
+      e = lib->entry(kraftwerk::service::TypeLibrary::Func, plain.drop_front(1).split('@').first);
+    return e;
+  }
+  // Kraftwerk: a constant stored to a struct field (kraftwerk.field
+  // metadata: record, field) whose record gives the field a constant set.
+  std::optional<std::string> FieldConstant(const llvm::Value *ptr, const llvm::Value *val) const {
+    const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+    auto *k = llvm::dyn_cast<llvm::ConstantInt>(val);
+    auto *i = llvm::dyn_cast<llvm::Instruction>(ptr);
+    const llvm::MDNode *md = i ? i->getMetadata("kraftwerk.field") : nullptr;
+    if (!lib || !k || !md || md->getNumOperands() != 2 || k->getBitWidth() > 64)
+      return std::nullopt;
+    auto *rec = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
+    auto *field = llvm::dyn_cast<llvm::MDString>(md->getOperand(1));
+    if (!rec || !field)
+      return std::nullopt;
+    for (std::string cand : {rec->getString().str(), "struct " + rec->getString().str(),
+                             "union " + rec->getString().str()}) {
+      if (!lib->definition(cand))
+        continue;
+      const llvm::json::Value *r = lib->resolve(llvm::json::Value(cand));
+      const llvm::json::Object *o = r ? r->getAsObject() : nullptr;
+      const llvm::json::Object *body = o ? (o->getObject("struct") ? o->getObject("struct") : o->getObject("union"))
+                                         : nullptr;
+      const llvm::json::Object *consts = body ? body->getObject("consts") : nullptr;
+      if (auto set = consts ? consts->getString(field->getString()) : std::nullopt) {
+        std::string n = lib->constantName(*set, k->getSExtValue());
+        if (!n.empty())
+          return n;
+      }
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+  // Kraftwerk: a constant compared with the result of a call whose return
+  // value has a constant set (GetLastError() == ERROR_ALREADY_EXISTS).
+  std::optional<Expr> NamedResultCompare(const llvm::Value *l, const llvm::Value *r, const char *op) {
+    auto call = [&](const llvm::Value *v) -> const llvm::CallBase * {
+      while (auto *ci = llvm::dyn_cast<llvm::CastInst>(v))
+        v = ci->getOperand(0);
+      return llvm::dyn_cast<llvm::CallBase>(v);
+    };
+    const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+    for (int swap = 0; swap < 2 && lib; ++swap) {
+      const llvm::Value *a = swap ? r : l, *b = swap ? l : r;
+      auto *k = llvm::dyn_cast<llvm::ConstantInt>(b);
+      const llvm::CallBase *c = call(a);
+      if (!k || !c || k->getBitWidth() > 64)
+        continue;
+      const llvm::json::Object *e = LibFunc(c);
+      auto set = e ? e->getString("ret_consts") : std::nullopt;
+      if (!set)
+        continue;
+      std::string n = lib->constantName(*set, k->getSExtValue());
+      if (n.empty())
+        continue;
+      Expr named{n.find(' ') == std::string::npos ? n : "(" + n + ")", kPrimary};
+      return swap ? Bin(named, op, Value(a), kEquality) : Bin(Value(a), op, named, kEquality);
+    }
+    return std::nullopt;
+  }
   // Kraftwerk: calls of named functions (imports, its own functions under
   // their readable names) and through pointers (a vftable slot named
   // "vfn.Class::method" prints as that method).
@@ -860,9 +955,56 @@ class Printer {
       else
         callee = "(*(void (*)())" + Paren(Value(t), kUnary) + ")";
     }
+    // A function the platform types declare: its header, and constant
+    // arguments by name (the parameter's constant set, NULL, TRUE/FALSE).
+    const llvm::json::Array *params = nullptr;
+    const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+    unsigned first = 0;
+    const llvm::json::Object *entry = LibFunc(c);
+    {
+      if (entry) {
+        if (auto h = entry->getString("header"))
+          c_headers.insert(lib->includeFor(*h));
+        params = entry->getArray("params");
+        // A hidden result pointer comes first.
+        if (params && c->arg_size() == params->size() + 1 && !entry->getBoolean("variadic").value_or(false))
+          first = 1;
+      }
+    }
     std::string s = callee + "(";
-    for (unsigned k = 0; k < c->arg_size(); ++k)
-      s += (k ? ", " : "") + Value(c->getArgOperand(k)).s;
+    for (unsigned k = 0; k < c->arg_size(); ++k) {
+      const llvm::Value *a = c->getArgOperand(k);
+      std::string text;
+      const llvm::json::Object *param =
+          params && k >= first && k - first < params->size() ? (*params)[k - first].getAsObject() : nullptr;
+      if (param) {
+        if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(a)) {
+          if (auto set = param->getString("consts"))
+            text = lib->constantName(*set, ci->getSExtValue());
+          if (text.empty() && ci->getBitWidth() <= 64 && ci->getZExtValue() <= 1)
+            if (const llvm::json::Value *t = param->get("type"))
+              if (auto sp = t->getAsString(); sp && (*sp == "BOOL" || *sp == "BOOLEAN"))
+                text = ci->isZero() ? "FALSE" : "TRUE";
+          // A negative value of a signed parameter (fd = -1).
+          if (text.empty() && ci->isNegative())
+            if (const llvm::json::Value *t = param->get("type"))
+              if (lib->layout(*t).isSigned)
+                text = std::to_string(ci->getSExtValue());
+        } else if (llvm::isa<llvm::ConstantPointerNull>(a)) {
+          text = "NULL";
+          uses_null = true;
+        } else if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(a);
+                   ce && ce->getOpcode() == llvm::Instruction::IntToPtr && read_string) {
+          // A constant string argument as a literal.
+          if (auto *addr = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
+            if (const llvm::json::Value *t = param->get("type"))
+              if (unsigned unit = kraftwerk::service::argnotes::charPointer(lib, lib->spell(*t)))
+                if (auto str = read_string(addr->getZExtValue(), unit))
+                  text = (unit == 2 ? "L" : "") + CLiteral(*str);
+        }
+      }
+      s += (k ? ", " : "") + (text.empty() ? Value(a).s : text);
+    }
     return {s + ")", kPrimary};
   }
   std::vector<std::string> alloca_decls; // uint8_t stack[N];
@@ -1619,6 +1761,9 @@ Expr Printer::Compare(const llvm::ICmpInst *c, llvm::CmpInst::Predicate pred) {
   if (!CType(l->getType()).size()) {
     return Unsupported(c);
   }
+  if (pred == llvm::CmpInst::ICMP_EQ || pred == llvm::CmpInst::ICMP_NE)
+    if (auto e = NamedResultCompare(l, r, pred == llvm::CmpInst::ICMP_EQ ? "==" : "!="))
+      return *e;
   switch (pred) {
     case llvm::CmpInst::ICMP_EQ: return Bin(Value(l), "==", Value(r), kEquality);
     case llvm::CmpInst::ICMP_NE: return Bin(Value(l), "!=", Value(r), kEquality);
@@ -2451,7 +2596,11 @@ std::string Printer::Print() {
           pc_store[s->getPointerOperand()] = s->getValueOperand();
           continue;
         }
-        const Expr v = Value(s->getValueOperand());
+        Expr v = Value(s->getValueOperand());
+        // A field with a constant set: the value by name (dwFlags =
+        // STARTF_USESHOWWINDOW).
+        if (auto named = FieldConstant(s->getPointerOperand(), s->getValueOperand()))
+          v = {*named, kPrimary};
         stmt(Deref(s->getValueOperand()->getType(), s->getPointerOperand()).s + " = " + v.s + ";");
         continue;
       }
@@ -3043,6 +3192,9 @@ std::string Printer::Print() {
                     StateField(k) + ";";
     state_decl += "\n};\nstruct state call_state(uint64_t target);\n";
   }
+  // NULL comes with windows.h; elsewhere from stddef.h.
+  if (uses_null && !c_headers.count("windows.h"))
+    c_headers.insert("stddef.h");
   out << "#include <stdbool.h>\n#include <stdint.h>\n";
   for (const auto &h : c_headers) {  // the typed calls' functions
     out << "#include <" << h << ">\n";
@@ -3157,7 +3309,8 @@ std::string Arg(int argc, char **argv, const char *flag) {
 
 kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     llvm::Function &f, uint64_t base, const std::vector<std::string> &paramTypes,
-    const std::string &retType, const std::vector<std::string> &paramFirstFields) {
+    const std::string &retType, const std::vector<std::string> &paramFirstFields,
+    const PrototypeDB *types, const StringReader &readString) {
   std::set<const llvm::BasicBlock *> disabled;
   std::string text;
   unsigned unsupported = 0;
@@ -3167,6 +3320,8 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     p.param_types = paramTypes;
     p.ret_type = retType;
     p.param_first_fields = paramFirstFields;
+    p.types = types;
+    p.read_string = readString;
     p.disabled_ivs = disabled;
     if (auto proto = prototypeFromMangledName(f.getName()))
       p.display_name = proto->name;

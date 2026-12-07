@@ -4,6 +4,7 @@
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/Session.h"
 #include "kraftwerk/Service/TypeLibrary.h"
+#include "kraftwerk/Support/BinaryImage.h"
 
 #include "llvm/ADT/StringExtras.h"
 
@@ -69,6 +70,31 @@ std::vector<std::string> argnotes::operands(llvm::StringRef text, llvm::StringRe
   if (!llvm::StringRef(cur).trim().empty())
     out.push_back(llvm::StringRef(cur).trim().str());
   return out;
+}
+
+unsigned argnotes::charPointer(const TypeLibrary *lib, llvm::StringRef spelling) {
+  std::string c = lib ? lib->canonicalSpelling(json::Value(spelling.str())) : spelling.str();
+  llvm::StringRef r = c;
+  if (r.count('*') != 1)
+    return 0;
+  if (r.contains("wchar_t") || r.contains("char16_t") ||
+      (lib && lib->platform() == "windows" && r.contains("unsigned short")))
+    return 2;
+  return r.contains("char") ? 1 : 0;
+}
+
+std::optional<std::string> argnotes::cString(const BinaryImage &image, uint64_t addr, unsigned unit) {
+  llvm::ArrayRef<uint8_t> b = image.bytesAt(addr);
+  std::string out;
+  for (size_t i = 0; i + unit <= b.size() && out.size() < 200; i += unit) {
+    unsigned ch = b[i] | (unit == 2 ? b[i + 1] << 8 : 0);
+    if (ch == 0)
+      return out;
+    if (ch >= 0x80 || (ch < 0x20 && ch != '\n' && ch != '\t' && ch != '\r'))
+      return std::nullopt;
+    out += char(ch);
+  }
+  return std::nullopt;
 }
 
 namespace {
@@ -260,38 +286,6 @@ std::optional<CallInfo> callPrototype(Session &s, const PrototypeDB &db, const I
   return ci;
 }
 
-/// 1 for a narrow, 2 for a wide character pointer type, else 0.
-unsigned charPointer(const PrototypeDB &db, const CType &t) {
-  if (!t.pointer)
-    return 0;
-  std::string c = t.spelling;
-  if (const TypeLibrary *lib = db.library())
-    c = lib->canonicalSpelling(json::Value(t.spelling));
-  llvm::StringRef r = c;
-  if (r.count('*') != 1)
-    return 0;
-  if (r.contains("wchar_t") || r.contains("char16_t") ||
-      (db.library() && db.library()->platform() == "windows" && r.contains("unsigned short")))
-    return 2;
-  return r.contains("char") ? 1 : 0;
-}
-
-/// The NUL-terminated string at `addr` (`unit` bytes per character) if it
-/// is printable; nullopt otherwise.
-std::optional<std::string> readString(Session &s, uint64_t addr, unsigned unit) {
-  llvm::ArrayRef<uint8_t> b = s.image()->bytesAt(addr);
-  std::string out;
-  for (size_t i = 0; i + unit <= b.size() && out.size() < 200; i += unit) {
-    unsigned ch = b[i] | (unit == 2 ? b[i + 1] << 8 : 0);
-    if (ch == 0)
-      return out;
-    if (ch >= 0x80 || (ch < 0x20 && ch != '\n' && ch != '\t' && ch != '\r'))
-      return std::nullopt;
-    out += char(ch);
-  }
-  return std::nullopt;
-}
-
 /// The note for parameter `i` set by `setter`.
 std::string note(Session &s, const PrototypeDB &db, const CallInfo &ci, size_t i,
                  const Insn &setter, std::optional<int64_t> value) {
@@ -304,8 +298,8 @@ std::string note(Session &s, const PrototypeDB &db, const CallInfo &ci, size_t i
     addr = uint64_t(*value);
   if (addr && (setter.mnemonic == "lea" || setter.mnemonic == "mov" || setter.mnemonic == "push" ||
                setter.mnemonic == "movabs" || setter.mnemonic == "adr" || setter.mnemonic == "add")) {
-    if (unsigned unit = charPointer(db, t))
-      if (auto str = readString(s, *addr, unit))
+    if (unsigned unit = t.pointer ? argnotes::charPointer(db.library(), t.spelling) : 0)
+      if (auto str = argnotes::cString(*s.image(), *addr, unit))
         return name + " = " + (unit == 2 ? "L" : "") + quoted(*str);
     if (auto str = s.stringAt(*addr))
       return name + " = " + (str->wide ? "L" : "") + quoted(str->text);

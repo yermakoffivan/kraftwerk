@@ -109,10 +109,10 @@
 # PSEUDO: uint64_t spawn(uint64_t rcx) {
 # PSEUDO: uint8_t stack[65536];
 # PSEUDO: _STARTUPINFOW.cb = 0x68;
-# PSEUDO-NEXT: _STARTUPINFOW.dwFlags = 1;
+# PSEUDO-NEXT: _STARTUPINFOW.dwFlags = STARTF_USESHOWWINDOW;
 # PSEUDO: _STARTUPINFOW.wShowWindow = 5;
 # Stores nothing reads (spills, the call's return address) are gone.
-# PSEUDO-NEXT: uint32_t ret = CreateProcessW(0, rcx, {{.*}}, &_STARTUPINFOW, &_PROCESS_INFORMATION);
+# PSEUDO-NEXT: uint32_t ret = CreateProcessW(NULL, rcx, NULL, NULL, FALSE, 0, NULL, NULL, &_STARTUPINFOW, &_PROCESS_INFORMATION);
 # PSEUDO-NOT: UNSUPPORTED
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"distance","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOFP
 # PSEUDOFP: double distance(double xmm0, double xmm1) {
@@ -124,7 +124,7 @@
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"GetStartupInfoW","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOP
 # PSEUDOP: void GetStartupInfoW(LPSTARTUPINFOW lpStartupInfo) {
 # PSEUDOP-NEXT: lpStartupInfo->cb = 0x68;
-# PSEUDOP-NEXT: lpStartupInfo->dwFlags = 0x100;
+# PSEUDOP-NEXT: lpStartupInfo->dwFlags = STARTF_USESTDHANDLES;
 
 # An import thunk (a function that is only `jmp [slot]`, here without a
 # symbol of its own) becomes a function named after the import, and calls

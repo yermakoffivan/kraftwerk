@@ -10,10 +10,14 @@
 #include "llvm/IR/Function.h"
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace kraftwerk::service {
+
+class PrototypeDB;
 
 struct PseudoC {
   std::string text;
@@ -27,10 +31,17 @@ struct PseudoC {
 /// prototype ("" where none; pointers default to void *).
 /// `paramFirstFields`: for struct-pointer parameters, the name of the
 /// field at offset 0 (accesses through the pointer itself are that field).
+/// `types`: the binary's platform types; calls of functions it declares get
+/// their header #included and constant arguments named (FILE_SHARE_READ,
+/// NULL). `readString(addr, unit)`: the C string at an address (for
+/// constant char pointer arguments), nullopt if there is none.
+using StringReader = std::function<std::optional<std::string>(uint64_t addr, unsigned unit)>;
 PseudoC printPseudoC(llvm::Function &f, uint64_t base,
                      const std::vector<std::string> &paramTypes = {},
                      const std::string &retType = "",
-                     const std::vector<std::string> &paramFirstFields = {});
+                     const std::vector<std::string> &paramFirstFields = {},
+                     const PrototypeDB *types = nullptr,
+                     const StringReader &readString = nullptr);
 
 } // namespace kraftwerk::service
 

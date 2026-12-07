@@ -26,9 +26,14 @@
 #include <string>
 #include <vector>
 
+namespace kraftwerk {
+class BinaryImage;
+}
+
 namespace kraftwerk::service {
 
 class Session;
+class TypeLibrary;
 
 /// Notes by instruction address for the calls in `insns` (in address
 /// order; a gap between two instructions ends straight-line code).
@@ -44,6 +49,12 @@ std::string family(llvm::StringRef reg);
 /// commas ("mov dword ptr [rsp+0x20], 0x03" -> {"dword ptr [rsp+0x20]",
 /// "0x03"}).
 std::vector<std::string> operands(llvm::StringRef text, llvm::StringRef mnemonic);
+/// 1 for a narrow, 2 for a wide character pointer type (spelling as in the
+/// library, "LPCWSTR", "const char *"), else 0.
+unsigned charPointer(const TypeLibrary *lib, llvm::StringRef spelling);
+/// The NUL-terminated string at `addr` (`unit` bytes per character, at
+/// most 200) if it is printable ASCII (tabs and newlines too).
+std::optional<std::string> cString(const BinaryImage &image, uint64_t addr, unsigned unit);
 } // namespace argnotes
 
 } // namespace kraftwerk::service
