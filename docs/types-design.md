@@ -200,7 +200,7 @@ of pointer constants other than 0 (SIG_IGN) are not named.
 
 - `#include` lines for the used functions and types (umbrella-mapped,
   minimal, sorted) instead of only `stdbool.h` / `stdint.h`; a
-  self-contained option emits the used definitions instead.
+  self-contained option emits the used definitions instead (done).
 - Type propagation on the LLVM IR of the C view: types flow from typed call
   results and arguments, typed parameters and struct fields, forward and
   backward; conflicting evidence falls back to the integer type. Names and
@@ -276,7 +276,20 @@ of `sub_15e0(...)` with every argument register; `test/Service/
 plt-alias.test`). Prototypes from C++ manglings take the platform's sizes
 from the library (pointers, references, `int`, `long`): the Itanium path
 made every integer 8 bytes and both assumed LP64, which read i386 stack
-arguments wrong. Stored lifts: lift-format 3. Still open: variable indexes
+arguments wrong. Stored lifts: lift-format 3.
+
+Self-contained pseudo C (`makeSelfContained`, `lib/Service/SelfContainedC.cpp`;
+the `lift` tool's `self_contained`, `POST /api/pseudo/self-contained`,
+Studio's "self-contained" switch on the C tab, deep link
+`?selfcontained=1`): the text is scanned for library names (functions,
+types, constants, constant-set members of the used functions and
+records); the non-standard #includes are replaced by `<stddef.h>`, forward
+declarations of records used only through pointers, the type definitions
+(dependencies first; records reached from a type the code names, through
+typedef chains too, are defined since the code may read their fields),
+`#define`s (`INVALID_HANDLE_VALUE` as a HANDLE) and the function
+declarations. The test compiles the output with clang (`-Werror`, integer
+arguments to pointer parameters aside). Still open: variable indexes
 through stack and global objects, types of non-library calls in the
 pseudo C (own functions' parameter types as evidence), pointer types with `*`, `p->arr[i]` and nested structs,
 the self-contained option.

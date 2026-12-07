@@ -1,8 +1,8 @@
 // Lift output: pseudo C, mach MLIR, LLVM IR, LLVM IR -O2, recompiled
 // assembly and diagnostics, with addresses linked to the disassembly cursor.
 
-import { useMemo } from 'react';
-import { big, hex, type LiftOptions } from '../api';
+import { useEffect, useMemo, useState } from 'react';
+import { api, big, hex, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
 import { cancelLift, liftCurrent, navigate, openFunction, setLiftOptions, setState, setStatus, useStore, displayName, type State, shownName } from '../store';
 import { CodeView, type LineBadge } from './CodeView';
@@ -69,6 +69,22 @@ export function OutputPane() {
   const names = useStore((s) => s.names);
   const cveMarks = useStore((s) => s.cveMarks);
   const demangle = useStore((s) => s.demangle);
+  // Pseudo C with the library's definitions instead of #includes (kept
+  // across sessions); the converted view of the current text.
+  const [selfContained, setSelfContained] = useState(() => {
+    const q = new URLSearchParams(location.search).get('selfcontained');  // deep link
+    return q !== null ? q === '1' : localStorage.getItem('kw.selfContained') === '1';
+  });
+  const [scView, setScView] = useState<{ src: string; text: string; addrs: string[] } | null>(null);
+  const pseudo = lift?.result?.pseudoC;
+  useEffect(() => {
+    if (!selfContained || !pseudo?.text || scView?.src === pseudo.text) return;
+    let live = true;
+    api.selfContained(pseudo.text, pseudo.addrs)
+      .then((v) => { if (live) setScView({ src: pseudo.text, ...v }); })
+      .catch((e: any) => setStatus(`self-contained C: ${e.message ?? e}`));
+    return () => { live = false; };
+  }, [selfContained, pseudo?.text]); // eslint-disable-line react-hooks/exhaustive-deps
   // Mangled C++ names in this lift's views, shown demangled.
   const demangled = useMemo(() => {
     const d = lift?.result?.demangled;
@@ -183,7 +199,9 @@ export function OutputPane() {
         </div>
       );
     } else {
-      const v = tab === 'c' ? (r.pseudoC ?? { text: '', addrs: [] }) : tab === 'mach' ? r.mach : tab === 'llvm' ? r.llvm : tab === 'llvmOpt' ? r.llvmOpt : r.asm;
+      const pc = r.pseudoC ?? { text: '', addrs: [] };
+      const sc = selfContained && scView && scView.src === pc.text ? scView : null;
+      const v = tab === 'c' ? (sc ?? pc) : tab === 'mach' ? r.mach : tab === 'llvm' ? r.llvm : tab === 'llvmOpt' ? r.llvmOpt : r.asm;
       const lang = tab === 'c' ? cLanguage : tab === 'mach' ? mlirLanguage : tab === 'asm' ? asmLanguage : llvmLanguage;
       body = tab === 'c' && !v.text ? (
         <PseudoCMissing />
@@ -219,6 +237,13 @@ export function OutputPane() {
           ))}
         </div>
         <span style={{ flex: 1 }} />
+        {tab === 'c' && r && r.ok && (
+          <label className="lift-opts" title="Replace the platform headers' #include lines with the definitions, constants and declarations the code uses">
+            <input type="checkbox" checked={selfContained} onChange={(e) => {
+              setSelfContained(e.target.checked);
+              localStorage.setItem('kw.selfContained', e.target.checked ? '1' : '0');
+            }} /> self-contained
+          </label>)}
         {r && r.ok && <span style={{ color: 'var(--fg-dim)', fontSize: 12 }}>{shownName(displayName(lift!.addr))} · {r.instructions} insns · {r.seconds.toFixed(2)}s</span>}
         {r && r.ok && lift?.options && <span className="lift-opts" title="The options this result was lifted with">{optionsText(lift.options)}</span>}
       </div>

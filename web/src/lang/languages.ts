@@ -200,6 +200,8 @@ const cParser: StreamParser<unknown> = {
       // "DWORD a, b") or a pointer declarator ("void *p"; the printer
       // spaces a multiplication: "a * b").
       if (stream.match(/^\s+(?:const\s+)?\**[A-Za-z_]\w*\s*(?:[=;,)\[]|$)/, false)) return 'typeName';
+      // The name a typedef declares ("typedef void *HANDLE;").
+      if (/^\s*typedef\b/.test(stream.string) && stream.match(/^\s*[;,[]/, false)) return 'typeName';
       // A named constant (GENERIC_READ, NULL, TRUE): all capitals, not a
       // field ("p->X", "s.Y") or an object with fields ("_STARTUPINFOW.cb").
       const before = stream.string.slice(Math.max(0, stream.start - 2), stream.start);

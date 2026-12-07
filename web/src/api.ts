@@ -210,6 +210,10 @@ export const api = {
    *  start, the end of the previous segment). */
   disasmBefore: (addr: bigint, count: number) =>
     req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}&before=1`).then(noteInsns),
+  /** A pseudo C view without the library's #includes: the definitions,
+   *  constants and declarations it uses instead. */
+  selfContained: (text: string, addrs: string[]) =>
+    req<{ text: string; addrs: string[] }>('POST', '/api/pseudo/self-contained', { text, addrs }),
   types: (filter: string, kind = '', library = '') =>
     req<TypeSearch>('GET', `/api/types?filter=${encodeURIComponent(filter)}&kind=${kind}&library=${encodeURIComponent(library)}`),
   typeEntry: (kind: TypeKind, name: string, library = '') =>

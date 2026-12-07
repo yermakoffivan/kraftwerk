@@ -1,6 +1,7 @@
 //===- Tools.cpp - Tools the agent can call on a session ------------------===//
 
 #include "kraftwerk/Service/Tools.h"
+#include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/CVE.h"
 #include "kraftwerk/Service/SourceLayout.h"
@@ -908,14 +909,21 @@ std::vector<Tool> makeTools() {
                        {"devirtualize", prop("boolean", "evaluate the function through an interpreter it runs over constant bytecode (VM devirtualization; the trace shows as vm.insn in the mach view)")},
                        {"snapshot", prop("boolean", "treat the binary as a memory snapshot: fold loads from writable data sections (.data) when unwritten by the function")},
                        {"callee_arity", prop("boolean", "lift callees (2 levels) to give calls their real argument count (default true)")},
+                       {"self_contained", prop("boolean", "view c: the platform types the code uses (definitions, constants, function declarations) instead of #include lines")},
                        {"returns", json::Object{{"type", "string"},
                                                 {"enum", json::Array{"rax", "state"}},
                                                 {"description", "rax (default): C-like function of the argument registers returning rax, or void if rax is never set; state: the full machine state in and out"}}}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string text = liftToolText(ctx, a);
-                 if (argStr(a, "view", "llvm_o2") == "c")
+                 if (argStr(a, "view", "llvm_o2") == "c") {
                    text = applyVarNames(text, ctx.session.varNames(argAddr(ctx, a, "addr")));
+                   if (argBool(a, "self_contained", false))
+                     if (const TypeLibrary *lib = TypeLibrary::get(ctx.session.typeLibraryName())) {
+                       std::vector<uint64_t> addrs;
+                       makeSelfContained(text, addrs, *lib);
+                     }
+                 }
                  return text;
                }});
 

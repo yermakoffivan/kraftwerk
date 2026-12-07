@@ -110,7 +110,8 @@ function defaultLayout(a: DockviewApi) {
  *  brings panes to the front (patch, jobs, xrefs, ...); abi=, resolve=,
  *  mba= set the lift options first; demangle=1|0 shows C++ names demangled
  *  (or not). type=KIND:NAME opens a Types entry. theme=ID is applied at
- *  startup. */
+ *  startup. selfcontained=1|0 switches the pseudo C's self-contained form
+ *  (read by the Output pane). */
 function openDeepLink() {
   const q = new URLSearchParams(location.search);
   const opts: Record<string, unknown> = {};

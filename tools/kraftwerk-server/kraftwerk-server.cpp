@@ -52,6 +52,7 @@
 #include "kraftwerk/Service/ArgNotes.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/TypeLibrary.h"
+#include "kraftwerk/Service/PseudoC.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -2790,6 +2791,26 @@ void addRoutes(httplib::Server &svr) {
 
   // Define/undefine data items (keys d / a / u): {addr, size} with size 1, 2, 4, 8 (0
   // undefines), or {addr, type: "string"}.
+  // A pseudo C view ({text, addrs}) without the library's #includes: the
+  // definitions, constants and declarations it uses instead (Studio's
+  // "self-contained" switch of the C tab).
+  svr.Post("/api/pseudo/self-contained", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    const TypeLibrary *lib = TypeLibrary::get(s->typeLibraryName());
+    if (!lib)
+      return sendError(res, "no type library for this binary");
+    TextView v;
+    v.text = body->getString("text").value_or("").str();
+    if (const json::Array *as = body->getArray("addrs"))
+      for (const json::Value &a : *as)
+        v.lineAddrs.push_back(parseAddr(a.getAsString().value_or("")).value_or(0));
+    makeSelfContained(v.text, v.lineAddrs, *lib);
+    sendJson(res, viewJson(v));
+  });
+
   svr.Post("/api/data-type", [](const httplib::Request &req, httplib::Response &res) {
     NEED_SESSION(s);
     auto body = parseBody(req, res);

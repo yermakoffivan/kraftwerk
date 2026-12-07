@@ -18,6 +18,7 @@
 namespace kraftwerk::service {
 
 class PrototypeDB;
+class TypeLibrary;
 
 struct PseudoC {
   std::string text;
@@ -42,6 +43,14 @@ PseudoC printPseudoC(llvm::Function &f, uint64_t base,
                      const std::vector<std::string> &paramFirstFields = {},
                      const PrototypeDB *types = nullptr,
                      const StringReader &readString = nullptr);
+
+/// Pseudo C without the library's headers: its non-standard #include lines
+/// replaced by what the text uses from `lib`: forward declarations of
+/// records used only through pointers, the type definitions (dependencies
+/// first), #defines of the constants and the function declarations.
+/// `lineAddrs` (one per line of `text`) is kept in step: new lines get 0.
+void makeSelfContained(std::string &text, std::vector<uint64_t> &lineAddrs,
+                       const TypeLibrary &lib);
 
 } // namespace kraftwerk::service
 

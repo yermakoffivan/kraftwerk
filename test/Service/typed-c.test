@@ -65,3 +65,24 @@
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"ImageRvaToVa","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ELEM
 # ELEM: NtHeaders->OptionalHeader.DataDirectory[1].Size
 # ELEM-SAME: NtHeaders->OptionalHeader.DataDirectory[(uint64_t)Rva & 0xf].VirtualAddress
+
+# Self-contained pseudo C (lift's self_contained): the library's #includes
+# replaced by the definitions, constants and declarations the code uses; it
+# compiles (the printer's integer arguments to pointer parameters aside).
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"touch","abi":"win64","view":"c","self_contained":true}' | grep -v '^;' > %t.touch.c
+# RUN: FileCheck %s --check-prefix=SELF < %t.touch.c
+# RUN: clang --target=x86_64-windows-msvc -fsyntax-only -Wno-int-conversion -Werror %t.touch.c
+# SELF-NOT: #include <windows.h>
+# SELF: #include <stddef.h>
+# SELF: typedef void *HANDLE;
+# SELF: #define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
+# SELF: #define FILE_SHARE_NONE 0
+# SELF: HANDLE CreateFileW(LPCWSTR lpFileName,
+# SELF: BOOL CloseHandle(HANDLE hObject);
+# SELF: uint64_t touch(uint64_t rcx) {
+# Records the code reads through pointer typedefs (and chains of them) are
+# defined, not only declared.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"ImageRvaToVa","abi":"win64","view":"c","self_contained":true}' | grep -v '^;' > %t.nt.c
+# RUN: clang --target=x86_64-windows-msvc -fsyntax-only -Wno-int-conversion -Werror %t.nt.c
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"map_it","view":"c","self_contained":true}' | grep -v '^;' > %t.mmap.c
+# RUN: clang --target=x86_64-linux-gnu -fsyntax-only -Wno-int-conversion -Werror %t.mmap.c
