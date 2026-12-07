@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/Session.h"
+#include "kraftwerk/Support/Copyright.h"
 
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
@@ -122,14 +123,28 @@ std::string Session::debugError() const {
   return debugErr;
 }
 
-std::string Session::loadDebugInfo(const std::string &path, bool force, bool remember) {
-  std::string err = loadDebugInfoImpl(path, force, remember);
+std::string Session::loadDebugInfo(const std::string &path, bool force, bool remember,
+                                   DebugProgress *progress) {
+  std::string err = loadDebugInfoImpl(path, force, remember, progress);
   std::lock_guard<std::mutex> g(debugMu);
   debugErr = err;
   return err;
 }
 
-std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool remember) {
+void Session::debugLiftsFor(const std::string &key) {
+  json::Value k(key);
+  std::string text;
+  llvm::raw_string_ostream(text) << k;
+  std::string old = extra("debug_lifts");
+  if (old == text || (old.empty() && key.empty()))
+    return;
+  clearLifts();
+  clearSummaries();
+  setExtra("debug_lifts", text);
+}
+
+std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool remember,
+                                       DebugProgress *progress) {
   DebugLocation loc = path.empty() ? debugLocation() : relocateDebugInfo(path);
   if (loc.kind == DebugLocation::Kind::None)
     return "the binary names no debug info";
@@ -145,14 +160,35 @@ std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool
   } else {
     return "no matching debug file found";
   }
-  std::string error;
-  auto img = image();
-  auto imp = importDebugInfo(loc, file, *img, error, filePath);
-  if (!imp)
-    return error;
-  if (!loc.found)
-    imp->warnings.insert(imp->warnings.begin(),
-                         "loaded with force: the file belongs to another build");
+  // The converted import from the project's cache while the debug file,
+  // the binary and the converter stay the same.
+  constexpr int kDebugImportFormat = 1;
+  std::string key = file + "|" + fileStamp(file) + "|" + fileStamp(filePath) + "|" +
+                    kraftwerk::kVersion + "|debug-format " + std::to_string(kDebugImportFormat) +
+                    (loc.found ? "" : "|force");
+  std::optional<DebugImport> imp;
+  if (progress)
+    progress->setPhase("reading", 0);
+  if (auto cached = cachedDebugImport(loc.identity(), key)) {
+    imp = DebugImport::fromJson(*cached);
+    if (imp)
+      imp->cached = true;
+  }
+  if (!imp) {
+    std::string error;
+    auto img = image();
+    imp = importDebugInfo(loc, file, *img, error, filePath, progress);
+    if (!imp)
+      return error;
+    if (!loc.found)
+      imp->warnings.insert(imp->warnings.begin(),
+                           "loaded with force: the file belongs to another build");
+    if (progress)
+      progress->setPhase("caching", 0);
+    storeDebugImport(loc.identity(), key, imp->toJson());
+  }
+  if (progress)
+    progress->setPhase("indexing", 0);
   auto layer = std::make_shared<DebugLayer>();
   for (size_t i = 0; i < imp->symbols.size(); ++i) {
     layer->byAddr.emplace(imp->symbols[i].addr, i);
@@ -173,8 +209,7 @@ std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool
       o["force"] = true;
     store(*this, std::move(o));
   }
-  clearLifts();
-  clearSummaries();
+  debugLiftsFor(key);
   std::lock_guard<std::mutex> g(indexMu);
   functionsBuilt = xrefsBuilt = false;
   return "";
@@ -188,8 +223,7 @@ void Session::unloadDebugInfo(bool remember) {
   setDebugLibrary("");
   if (remember)
     declineDebugInfo();
-  clearLifts();
-  clearSummaries();
+  debugLiftsFor("");
   std::lock_guard<std::mutex> g(indexMu);
   functionsBuilt = xrefsBuilt = false;
 }
@@ -197,15 +231,13 @@ void Session::unloadDebugInfo(bool remember) {
 void Session::autoLoadDebug() {
   DebugOptions o = debugOptions();
   DebugLocation loc = debugLocation();
-  if (loc.kind == DebugLocation::Kind::None)
-    return;
   Stored st = stored(*this);
   std::string error;
-  if (!o.locate.explicitFile.empty()) {
+  if (loc.kind == DebugLocation::Kind::None) {
+  } else if (!o.locate.explicitFile.empty()) {
     // --pdb / --debug-file: what the user named on the command line.
     error = loadDebugInfo("", false, /*remember=*/false);
   } else if (o.mode == DebugMode::Off || st.state == "declined") {
-    return;
   } else if (st.state == "loaded") {
     error = loadDebugInfo(st.path, st.force, /*remember=*/false);
   } else if (loc.found && (o.mode == DebugMode::Auto || loc.kind == DebugLocation::Kind::Dwarf)) {
@@ -214,4 +246,7 @@ void Session::autoLoadDebug() {
     error = loadDebugInfo("", false, /*remember=*/false);
   }
   (void)error; // the status (debugState, the dialog) shows what happened
+  // Nothing loaded: lifts stored with debug info no longer apply.
+  if (!debugImport())
+    debugLiftsFor("");
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, type DebugCandidate, type DebugInfo } from '../api';
+import { api, type DebugCandidate, type DebugInfo, type DebugLoadProgress } from '../api';
 import { getState, setState, setStatus, userTypesChanged } from '../store';
 import { Modal } from './Dialogs';
 
@@ -30,17 +30,22 @@ export function DebugInfoDialog() {
     catch (e: any) { setErr(String(e.message ?? e)); }
   };
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<DebugLoadProgress | null>(null);
   const run = async (f: () => Promise<DebugInfo>, done: string) => {
     setBusy(true);
+    setProgress(null);
     try {
       const d = await f();
       setInfo(d); updateSession(d); setErr('');
       await userTypesChanged();
       setStatus(done + (d.loaded ? `: ${d.loaded.functions} functions, ${d.loaded.globals} globals` : ''));
-    } catch (e: any) { setErr(String(e.message ?? e)); }
-    finally { setBusy(false); }
+    } catch (e: any) {
+      setErr(String(e.message ?? e));
+      api.debugInfo().then((d) => { setInfo(d); updateSession(d); }).catch(() => {});
+    }
+    finally { setBusy(false); setProgress(null); }
   };
-  const load = (p?: string, force?: boolean) => run(() => api.loadDebugInfo(p, force), 'Debug info loaded');
+  const load = (p?: string, force?: boolean) => run(() => api.loadDebugInfo(p, force, setProgress), 'Debug info loaded');
   const unload = () => run(() => api.unloadDebugInfo(), 'Debug info unloaded');
   const check = async () => {
     if (!path.trim()) return;
@@ -75,7 +80,11 @@ export function DebugInfoDialog() {
         <div>{summary}</div>
         {info.kind !== 'none' && <div className="hint">{stateText[info.state] ?? info.state}{info.source && info.state !== 'loaded' ? ` ${info.source}` : ''}</div>}
         {info.error && <div className="error-box">Loading failed: {info.error}</div>}
-        {info.loaded && <div className="hint">{info.loaded.source}: {info.loaded.functions} functions, {info.loaded.globals} globals</div>}
+        {info.loaded && <div className="hint">{info.loaded.source}: {info.loaded.functions} functions, {info.loaded.globals} globals{info.loaded.cached ? ' (from the project\'s cache)' : ''}</div>}
+        {busy && progress && <div className="hint">
+          Loading: {progress.phase}{progress.total ? ` ${progress.current} / ${progress.total}` : ''} ({progress.elapsed.toFixed(1)} s){' '}
+          <button className="btn" onClick={() => api.cancelDebugLoad()}>Cancel</button>
+        </div>}
         {info.loaded && info.loaded.warnings.length > 0 && <div className="error-box">{info.loaded.warnings.join('\n')}</div>}
         {info.found.length > 0 && <>
           <div className="hint" style={{ marginTop: 8 }}>Where it looked</div>

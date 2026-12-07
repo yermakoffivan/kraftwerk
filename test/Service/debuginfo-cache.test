@@ -1,0 +1,29 @@
+# Debug info, phase 5 (docs/debuginfo-design.md): the converted import is
+# kept in the project database and read from there while the debug file,
+# the binary and Kraftwerk stay the same.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x.obj /out:%t/x.exe /pdb:%t/x.pdb
+
+# The first load converts the PDB; the next open reads the cache, with the
+# same names, types and stack variables.
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=debug_info | FileCheck %s --check-prefix=FIRST
+# FIRST: loaded: PDB: {{.*}}x.pdb: 8 functions, 2 globals{{$}}
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=debug_info | FileCheck %s --check-prefix=CACHED
+# CACHED: loaded: PDB: {{.*}}x.pdb: 8 functions, 2 globals (from the project's cache)
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=LIFT
+# LIFT: int use_scalars(int i) {
+# LIFT: int n; // at stack
+# LIFT: touch(&n, &p);
+
+# A changed debug file is converted again (and cached again).
+# RUN: touch -d '2001-01-01' %t/x.pdb
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=debug_info | FileCheck %s --check-prefix=FIRST
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=debug_info | FileCheck %s --check-prefix=CACHED
+
+# The same for DWARF in the binary.
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/debuginfo.c -o %t/x.so
+# RUN: kraftwerk-server %t/x.so --tool=debug_info | FileCheck %s --check-prefix=DWARF1
+# DWARF1: loaded: DWARF: {{.*}}x.so: 7 functions, 2 globals{{$}}
+# RUN: kraftwerk-server %t/x.so --tool=debug_info | FileCheck %s --check-prefix=DWARF2
+# DWARF2: loaded: DWARF: {{.*}}x.so: 7 functions, 2 globals (from the project's cache)

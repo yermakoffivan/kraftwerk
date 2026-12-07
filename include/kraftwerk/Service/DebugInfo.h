@@ -12,7 +12,9 @@
 
 #include "llvm/ADT/StringRef.h"
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -108,8 +110,33 @@ struct DebugImport {
   /// Functions and globals, sorted by address, one per address.
   std::vector<Symbol> symbols;
   std::vector<std::string> warnings;
+  /// Read from the project's cache (Session), not from the file.
+  bool cached = false;
   unsigned functions() const;
   unsigned globals() const;
+  /// The import as JSON (the project cache, Session) and back.
+  std::string toJson() const;
+  static std::optional<DebugImport> fromJson(llvm::StringRef text);
+};
+
+/// Progress of an import (a server job): the phase ("modules", "types"),
+/// its items done of total; `cancel` stops it ("cancelled").
+struct DebugProgress {
+  std::atomic<unsigned> done{0}, total{0};
+  std::atomic<bool> cancel{false};
+  mutable std::mutex mu;
+  std::string phase;
+  void setPhase(std::string p, unsigned n) {
+    std::lock_guard<std::mutex> g(mu);
+    phase = std::move(p);
+    done = 0;
+    total = n;
+  }
+  std::string currentPhase() const {
+    std::lock_guard<std::mutex> g(mu);
+    return phase;
+  }
+  bool cancelled() const { return cancel.load(); }
 };
 
 /// Reads `path` (a PDB or a file with DWARF) for `image`. Nullopt with
@@ -118,14 +145,16 @@ struct DebugImport {
 /// variables when the debug file has none).
 std::optional<DebugImport> importDebugInfo(const DebugLocation &loc, llvm::StringRef path,
                                            const BinaryImage &image, std::string &error,
-                                           llvm::StringRef binaryPath = "");
+                                           llvm::StringRef binaryPath = "",
+                                           DebugProgress *progress = nullptr);
 
 namespace dbg {
 std::optional<DebugImport> importPdb(llvm::StringRef path, const BinaryImage &image,
-                                     const TypeLibrary *platform, std::string &error);
+                                     const TypeLibrary *platform, std::string &error,
+                                     DebugProgress *progress);
 std::optional<DebugImport> importDwarf(llvm::StringRef path, const BinaryImage &image,
                                        const TypeLibrary *platform, std::string &error,
-                                       llvm::StringRef binaryPath);
+                                       llvm::StringRef binaryPath, DebugProgress *progress);
 /// Sorts by address and keeps one symbol per address (functions first,
 /// then the first name seen).
 void finishSymbols(DebugImport &imp);

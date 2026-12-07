@@ -1,6 +1,6 @@
 # Debug info: PDB and DWARF (plan)
 
-Status: phases 1-4 done (2026-12-07); phases 5-6 open. Read
+Status: phases 1-5 done (2026-12-07); phase 6 open. Read
 `docs/HANDOVER.md`, then `docs/types-design.md` (Phase 7: overlays, applied
 types), then this. What was built differs from the plan below in a few
 places; see the "Phase N as built" sections.
@@ -597,6 +597,49 @@ to load it. An explicit request by the user through the agent is fine.
   `&local` and record elements at variable indexes stay arithmetic there;
   a constant address stored into a pointer variable prints as a number
   (`p = 0x3528`, not `g_cfg.name`).
+
+## Phase 5 as built (2026-12-07)
+
+- Cache: table `debug_import(identity TEXT PRIMARY KEY, key TEXT, json
+  BLOB)`, one row per identity (`DebugImport::toJson` / `fromJson`). The
+  key is the debug file's path and stamp (size, mtime), the binary's
+  stamp, the Kraftwerk version, `kDebugImportFormat` (1; bump when the
+  converters change their output) and whether it was forced; a different
+  key converts again and replaces the row. `DebugImport::cached` marks a
+  cached load ("(from the project's cache)" in `debug_info`, `cached` in
+  `debugInfo.loaded`).
+- Stored lifts and summaries are cleared only when the loaded debug info
+  changes: extra `debug_lifts` holds the key they were made with ("" for
+  none), so reopening a project keeps its lifts (before, every open with
+  debug info cleared them).
+- Progress: `DebugProgress` (phase, done/total, cancel) through
+  `importDebugInfo`; phases reading, symbols, modules (PDB module
+  streams), functions and types (DWARF units), types (TPI records),
+  caching, indexing. Cancelling returns the error "cancelled" and leaves
+  nothing loaded.
+- Server job: `POST /api/debuginfo/load {path?, force?}` returns
+  `{job: true}` (a running load of the same session is joined);
+  `GET /api/debuginfo/job` gives `{done: false, phase, current, total,
+  elapsed}` and then `{done: true, error?, debugInfo}`;
+  `DELETE /api/debuginfo/job` cancels. Studio's dialog polls it, shows
+  the phase and counts and has Cancel. The agent tools and the automatic
+  load on open stay synchronous (cached reopen: fractions of a second).
+- Scale, measured on a generated program (20 files, 50k records with
+  typedefs, 12.5k enums, 100k functions with a stack record each, 2k
+  globals; no third-party input): PE + 50 MB PDB: 1.7 s cold, 0.18 s
+  cached reopen, about 790 MB peak while converting; ELF with 34 MB of
+  DWARF: 1.6 s cold (10.7 s before the CFI lookup was indexed: it
+  scanned every FDE per function), 0.24 s cached, about 880 MB peak.
+  Listing a function, a type lookup and a lift with it loaded: 0.2-0.6 s.
+- Fixed on the way: `lookup_type` printed array and pointer fields as
+  `int [5] f3` / `struct s *  p`; now C declarators (`RecordType::text`).
+- Test: `test/Service/debuginfo-cache.test` (PDB and DWARF: converted,
+  then cached; a touched PDB is converted again). The job API was
+  checked by hand with curl (no HTTP tests in the suite).
+- Open: peak memory of a cold load (the whole DWARF context and the type
+  lines are held at once); the first automatic DWARF load blocks opening
+  the binary for that long; no Qt5Core-sized real PDB was available
+  locally to time.
 
 ## Open points to settle while implementing
 

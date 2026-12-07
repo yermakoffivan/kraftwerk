@@ -13,6 +13,8 @@
 #include "kraftwerk/Support/BinaryImage.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
 using namespace kraftwerk;
@@ -25,6 +27,56 @@ unsigned DebugImport::functions() const {
 
 unsigned DebugImport::globals() const {
   return unsigned(symbols.size()) - functions();
+}
+
+std::string DebugImport::toJson() const {
+  json::Array syms;
+  for (const Symbol &sy : symbols)
+    syms.push_back(json::Array{int64_t(sy.addr), int64_t(sy.size), sy.name, sy.isFunction});
+  json::Array warns;
+  for (const std::string &w : warnings)
+    warns.push_back(w);
+  json::Object o{{"source", source},   {"identity", identity}, {"kind", kind},
+                 {"path", path},       {"entries", entries},   {"symbols", std::move(syms)},
+                 {"warnings", std::move(warns)}};
+  std::string out;
+  raw_string_ostream os(out);
+  os << json::Value(std::move(o));
+  return out;
+}
+
+std::optional<DebugImport> DebugImport::fromJson(StringRef text) {
+  auto v = json::parse(text);
+  if (!v) {
+    consumeError(v.takeError());
+    return std::nullopt;
+  }
+  const json::Object *o = v->getAsObject();
+  if (!o)
+    return std::nullopt;
+  DebugImport imp;
+  auto str = [&](const char *k) { return o->getString(k).value_or("").str(); };
+  imp.source = str("source");
+  imp.identity = str("identity");
+  imp.kind = str("kind");
+  imp.path = str("path");
+  imp.entries = str("entries");
+  if (const json::Array *a = o->getArray("symbols"))
+    for (const json::Value &e : *a) {
+      const json::Array *t = e.getAsArray();
+      if (!t || t->size() != 4)
+        return std::nullopt;
+      Symbol sy;
+      sy.addr = uint64_t((*t)[0].getAsInteger().value_or(0));
+      sy.size = uint64_t((*t)[1].getAsInteger().value_or(0));
+      sy.name = (*t)[2].getAsString().value_or("").str();
+      sy.isFunction = (*t)[3].getAsBoolean().value_or(false);
+      imp.symbols.push_back(std::move(sy));
+    }
+  if (const json::Array *a = o->getArray("warnings"))
+    for (const json::Value &w : *a)
+      imp.warnings.push_back(w.getAsString().value_or("").str());
+  return imp;
 }
 
 void dbg::finishSymbols(DebugImport &imp) {
@@ -50,13 +102,13 @@ void dbg::finishSymbols(DebugImport &imp) {
 
 std::optional<DebugImport> service::importDebugInfo(const DebugLocation &loc, StringRef path,
                                                     const BinaryImage &image, std::string &error,
-                                                    StringRef binaryPath) {
+                                                    StringRef binaryPath, DebugProgress *progress) {
   std::optional<DebugImport> imp;
   const TypeLibrary *platform = TypeLibrary::get(platformLibraryName(image));
   if (loc.kind == DebugLocation::Kind::Pdb)
-    imp = dbg::importPdb(path, image, platform, error);
+    imp = dbg::importPdb(path, image, platform, error, progress);
   else if (loc.kind == DebugLocation::Kind::Dwarf)
-    imp = dbg::importDwarf(path, image, platform, error, binaryPath);
+    imp = dbg::importDwarf(path, image, platform, error, binaryPath, progress);
   else
     error = "the binary names no debug info";
   if (!imp)

@@ -335,6 +335,16 @@ struct Job {
 
 json::Object liftResultJson(const Job &job);
 
+/// Loading debug info in the background (docs/debuginfo-design.md, phase
+/// 5): one at a time per server; its phase and counts while it runs.
+struct DebugLoadJob {
+  std::shared_ptr<Session> session;
+  DebugProgress progress;
+  std::atomic<bool> done{false};
+  std::string error; // set before done
+  std::chrono::steady_clock::time_point started;
+};
+
 struct AgentConfig {
   std::string endpoint;
   std::string model;
@@ -347,6 +357,7 @@ struct AgentConfig {
 struct State {
   std::mutex mu;
   std::shared_ptr<Session> session;
+  std::shared_ptr<DebugLoadJob> debugLoad; // the last debug info load
   std::shared_ptr<DexSession> dex; // a DEX/APK instead of a native binary
   std::shared_ptr<JsSession> js;   // a JavaScript file
   std::shared_ptr<WasmSession> wasm; // a WebAssembly module
@@ -426,6 +437,7 @@ json::Value debugInfoJson(Session &s) {
                                {"path", imp->path},
                                {"functions", int64_t(imp->functions())},
                                {"globals", int64_t(imp->globals())},
+                               {"cached", imp->cached},
                                {"warnings", std::move(warnings)}};
   }
   return o;
@@ -3371,8 +3383,9 @@ void addRoutes(httplib::Server &svr) {
     s->declineDebugInfo();
     sendJson(res, debugInfoJson(*s));
   });
-  // POST /api/debuginfo/load {path?, force?} -> debugInfo, or an error
-  // (a file of another build without force).
+  // POST /api/debuginfo/load {path?, force?} -> {job: true}: loads in the
+  // background (a load already running is joined); poll
+  // GET /api/debuginfo/job, cancel with DELETE /api/debuginfo/job.
   svr.Post("/api/debuginfo/load", [](const httplib::Request &req, httplib::Response &res) {
     std::shared_ptr<Session> s = state.current();
     auto body = json::parse(req.body.empty() ? std::string("{}") : req.body);
@@ -3383,13 +3396,49 @@ void addRoutes(httplib::Server &svr) {
       sendError(res, !s ? "no binary open" : "bad request", 400);
       return;
     }
-    std::string err = s->loadDebugInfo(o->getString("path").value_or("").str(),
-                                       o->getBoolean("force").value_or(false));
-    if (!err.empty()) {
-      sendError(res, err, 400);
-      return;
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.debugLoad && !state.debugLoad->done && state.debugLoad->session == s)
+      return sendJson(res, json::Object{{"job", true}});
+    auto job = std::make_shared<DebugLoadJob>();
+    job->session = s;
+    job->started = std::chrono::steady_clock::now();
+    state.debugLoad = job;
+    std::string path = o->getString("path").value_or("").str();
+    bool force = o->getBoolean("force").value_or(false);
+    std::thread([job, path, force] {
+      job->error = job->session->loadDebugInfo(path, force, true, &job->progress);
+      job->done = true;
+    }).detach();
+    sendJson(res, json::Object{{"job", true}});
+  });
+  // GET /api/debuginfo/job -> {done, phase, current, total, elapsed} while
+  // it runs; {done: true, error?, debugInfo} when it has finished.
+  svr.Get("/api/debuginfo/job", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<DebugLoadJob> job;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      job = state.debugLoad;
     }
-    sendJson(res, debugInfoJson(*s));
+    if (!job)
+      return sendError(res, "no debug info load", 404);
+    double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - job->started).count();
+    if (!job->done)
+      return sendJson(res, json::Object{{"done", false},
+                                        {"phase", job->progress.currentPhase()},
+                                        {"current", int64_t(job->progress.done.load())},
+                                        {"total", int64_t(job->progress.total.load())},
+                                        {"elapsed", elapsed}});
+    json::Object o{{"done", true}, {"elapsed", elapsed}, {"debugInfo", debugInfoJson(*job->session)}};
+    if (!job->error.empty())
+      o["error"] = job->error;
+    sendJson(res, std::move(o));
+  });
+  svr.Delete("/api/debuginfo/job", [](const httplib::Request &, httplib::Response &res) {
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.debugLoad)
+      state.debugLoad->progress.cancel = true;
+    sendJson(res, json::Object{{"ok", true}});
   });
   // POST /api/debuginfo/unload -> debugInfo ("not now" is kept).
   svr.Post("/api/debuginfo/unload", [](const httplib::Request &, httplib::Response &res) {

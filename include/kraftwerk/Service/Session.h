@@ -233,8 +233,12 @@ public:
   /// win); stored lifts and summaries are dropped. `remember` keeps the
   /// decision in the project (reopening loads it again). Returns the error,
   /// empty on success.
+  /// `progress` (a server job) shows the phase and allows cancelling. The
+  /// converted import is cached in the project database (table
+  /// debug_import) while the debug file, the binary and Kraftwerk stay the
+  /// same.
   std::string loadDebugInfo(const std::string &path = "", bool force = false,
-                            bool remember = true);
+                            bool remember = true, DebugProgress *progress = nullptr);
   /// Drops the debug info; `remember` keeps "not now" in the project.
   void unloadDebugInfo(bool remember = true);
   /// Why the last load failed (empty: it did not), e.g. the automatic one
@@ -249,7 +253,17 @@ private:
   void locateDebug();
   /// On open: what the options and the project's decision say to load.
   void autoLoadDebug();
-  std::string loadDebugInfoImpl(const std::string &path, bool force, bool remember);
+  std::string loadDebugInfoImpl(const std::string &path, bool force, bool remember,
+                                DebugProgress *progress);
+  /// Stored lifts and summaries were made with the debug info of `key`
+  /// ("" none): clears them when that changes (extra "debug_lifts").
+  void debugLiftsFor(const std::string &key);
+  std::optional<std::string> cachedDebugImport(const std::string &identity,
+                                               const std::string &key) const;
+  void storeDebugImport(const std::string &identity, const std::string &key,
+                        const std::string &json);
+  /// "size:mtime" of a file (empty if it cannot be read).
+  static std::string fileStamp(const std::string &path);
   struct DebugLayer {
     std::shared_ptr<const DebugImport> imp;
     std::map<uint64_t, size_t> byAddr;

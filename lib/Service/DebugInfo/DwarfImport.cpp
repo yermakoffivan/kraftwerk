@@ -111,34 +111,55 @@ struct Frames {
   int64_t retBias = 0;
   std::map<uint64_t, std::map<uint32_t, int64_t>> cache;
 
+  // FDEs of all tables by start address, built on first use (where the
+  // debug file and the binary both describe a function, either will do).
+  std::vector<std::pair<uint64_t, const dwarf::FDE *>> index;
+  bool indexed = false;
+  const dwarf::FDE *fdeFor(uint64_t func) {
+    if (!indexed) {
+      indexed = true;
+      for (const DWARFDebugFrame *t : tables)
+        for (const dwarf::FrameEntry &e : t->entries())
+          if (auto *fde = dyn_cast<dwarf::FDE>(&e); fde && fde->getAddressRange())
+            index.push_back({fde->getInitialLocation(), fde});
+      std::stable_sort(index.begin(), index.end(),
+                       [](const auto &a, const auto &b) { return a.first < b.first; });
+    }
+    auto it = std::upper_bound(index.begin(), index.end(), func,
+                               [](uint64_t v, const auto &e) { return v < e.first; });
+    // The candidates start at or before func; the nearest covering one.
+    while (it != index.begin()) {
+      --it;
+      const dwarf::FDE *f = it->second;
+      if (func < f->getInitialLocation() + f->getAddressRange())
+        return f;
+      if (it->first + (1u << 20) < func)
+        break; // no FDE spans that far
+    }
+    return nullptr;
+  }
+
   const std::map<uint32_t, int64_t> *at(uint64_t func) {
     auto [it, fresh] = cache.try_emplace(func);
     if (!fresh)
       return it->second.empty() ? nullptr : &it->second;
-    for (const DWARFDebugFrame *t : tables) {
-      for (const dwarf::FrameEntry &e : t->entries()) {
-        auto *fde = dyn_cast<dwarf::FDE>(&e);
-        if (!fde || func < fde->getInitialLocation() ||
-            func >= fde->getInitialLocation() + fde->getAddressRange())
-          continue;
-        auto table = dwarf::createUnwindTable(fde);
-        if (!table) {
-          consumeError(table.takeError());
-          continue;
-        }
-        for (const dwarf::UnwindRow &r : *table) {
-          const dwarf::UnwindLocation &cfa = r.getCFAValue();
-          if (cfa.getLocation() != dwarf::UnwindLocation::RegPlusOffset || cfa.getDereference())
-            continue;
-          auto [k, added] = it->second.try_emplace(cfa.getRegister(), cfa.getOffset());
-          if (!added)
-            k->second = std::max<int64_t>(k->second, cfa.getOffset());
-        }
-        if (!it->second.empty())
-          return &it->second;
-      }
+    const dwarf::FDE *fde = fdeFor(func);
+    if (!fde)
+      return nullptr;
+    auto table = dwarf::createUnwindTable(fde);
+    if (!table) {
+      consumeError(table.takeError());
+      return nullptr;
     }
-    return nullptr;
+    for (const dwarf::UnwindRow &r : *table) {
+      const dwarf::UnwindLocation &cfa = r.getCFAValue();
+      if (cfa.getLocation() != dwarf::UnwindLocation::RegPlusOffset || cfa.getDereference())
+        continue;
+      auto [k, added] = it->second.try_emplace(cfa.getRegister(), cfa.getOffset());
+      if (!added)
+        k->second = std::max<int64_t>(k->second, cfa.getOffset());
+    }
+    return it->second.empty() ? nullptr : &it->second;
   }
   /// Register `reg`'s body value minus the entry SP.
   std::optional<int64_t> regOffset(uint64_t func, uint32_t reg) {
@@ -540,7 +561,7 @@ struct DwarfTypes {
 
 std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &image,
                                                const TypeLibrary *platform, std::string &error,
-                                               StringRef binaryPath) {
+                                               StringRef binaryPath, DebugProgress *progress) {
   auto buf = MemoryBuffer::getFile(path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
   if (!buf) {
     error = "cannot read " + path.str();
@@ -647,7 +668,17 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
       }
     }
   };
+  // Units twice: functions and globals, then the remaining named types.
+  if (progress)
+    progress->setPhase("functions", ctx->getNumCompileUnits());
   for (const auto &cu : ctx->compile_units()) {
+    if (progress) {
+      if (progress->cancelled()) {
+        error = "cancelled";
+        return std::nullopt;
+      }
+      ++progress->done;
+    }
     for (const DWARFDebugInfoEntry &e : cu->dies()) {
       DWARFDie d(cu.get(), &e);
       dwarf::Tag tag = d.getTag();
@@ -694,7 +725,16 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
     imp.warnings.push_back(std::to_string(unplaced) +
                            " stack variables skipped (no frame information for their base register)");
   // Named types nothing above referred to (the Types pane shows them all).
-  for (const auto &cu : ctx->compile_units())
+  if (progress)
+    progress->setPhase("types", ctx->getNumCompileUnits());
+  for (const auto &cu : ctx->compile_units()) {
+    if (progress) {
+      if (progress->cancelled()) {
+        error = "cancelled";
+        return std::nullopt;
+      }
+      ++progress->done;
+    }
     for (const DWARFDebugInfoEntry &e : cu->dies()) {
       DWARFDie d(cu.get(), &e);
       dwarf::Tag t = d.getTag();
@@ -704,6 +744,7 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
           d.getShortName() && !d.find(dwarf::DW_AT_declaration))
         types.type(d);
     }
+  }
   imp.entries = sink.finish();
   return imp;
 }

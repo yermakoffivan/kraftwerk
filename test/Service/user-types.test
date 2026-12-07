@@ -20,7 +20,7 @@
 # NODE: unsigned int count; // +0x8 bit 4
 # NODE: long long id; // +0x10
 # NODE: double weight; // +0x10
-# NODE: name; // +0x18
+# NODE: char name[16]; // +0x18
 # NODE: handler_t on_event; // +0x28
 # NODE: enum state st; // +0x30
 # NODE: unsigned int hdr.length; // +0x35

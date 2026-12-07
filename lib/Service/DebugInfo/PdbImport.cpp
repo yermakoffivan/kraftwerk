@@ -653,7 +653,15 @@ void prototype(PdbTypes &types, LazyRandomTypeCollection *ids, const P &proc, db
 } // namespace
 
 std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &image,
-                                             const TypeLibrary *platform, std::string &error) {
+                                             const TypeLibrary *platform, std::string &error,
+                                             DebugProgress *progress) {
+  auto cancelled = [&] {
+    if (progress && progress->cancelled()) {
+      error = "cancelled";
+      return true;
+    }
+    return false;
+  };
   std::unique_ptr<pdb::IPDBSession> session;
   if (Error e = pdb::NativeSession::createFromPdbPath(path, session)) {
     error = "cannot read the PDB: " + toString(std::move(e));
@@ -699,6 +707,8 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
   std::map<uint64_t, std::string> publics;
   std::map<uint64_t, bool> publicIsCode;
   std::vector<DataSym> globalData;
+  if (progress)
+    progress->setPhase("symbols", 0);
   if (file.hasPDBSymbolStream()) {
     if (auto syms = file.getPDBSymbolStream()) {
       for (const CVSymbol &sym : syms->getSymbolArray()) {
@@ -743,7 +753,13 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
                       json::Object{{"type", types->type(data.Type)}, {"var", data.Name.str()}});
   };
   const pdb::DbiModuleList &mods = dbi->modules();
+  if (progress)
+    progress->setPhase("modules", mods.getModuleCount());
   for (uint32_t i = 0; i < mods.getModuleCount(); ++i) {
+    if (cancelled())
+      return std::nullopt;
+    if (progress)
+      ++progress->done;
     pdb::DbiModuleDescriptor desc = mods.getModuleDescriptor(i);
     uint16_t sn = desc.getModuleStreamIndex();
     if (sn == pdb::kInvalidStreamIndex)
@@ -1007,7 +1023,15 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
     for (const auto &[n, ti] : udts)
       types->udt(n, ti);
     // Every named record and enum (the Types pane shows them all).
+    if (progress)
+      progress->setPhase("types", types->types.size());
+    unsigned n = 0;
     for (std::optional<TypeIndex> ti = types->types.getFirst(); ti; ti = types->types.getNext(*ti)) {
+      if (progress && (++n & 1023) == 0) {
+        progress->done = n;
+        if (cancelled())
+          return std::nullopt;
+      }
       CVType t = types->types.getType(*ti);
       if (t.kind() == LF_STRUCTURE || t.kind() == LF_CLASS || t.kind() == LF_UNION ||
           t.kind() == LF_ENUM || t.kind() == LF_INTERFACE)

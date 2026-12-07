@@ -37,8 +37,11 @@ export interface DebugInfo {
   /** Why the last load failed. */
   error?: string;
   /** What is loaded. */
-  loaded?: { source: string; path: string; functions: number; globals: number; warnings: string[] };
+  loaded?: { source: string; path: string; functions: number; globals: number; cached?: boolean; warnings: string[] };
 }
+/** A debug info load running on the server. */
+export interface DebugLoadProgress { phase: string; current: number; total: number; elapsed: number }
+interface DebugLoadJob extends Partial<DebugLoadProgress> { done: boolean; error?: string; debugInfo?: DebugInfo }
 export interface AgentConfig {
   endpoint: string; model: string; temperature: number; maxSteps: number;
   maxToolChars: number; hasApiKey: boolean;
@@ -241,7 +244,21 @@ export const api = {
   debugInfo: () => req<DebugInfo>('GET', '/api/debuginfo'),
   checkDebugFile: (path: string) => req<DebugCandidate>('GET', '/api/debuginfo?path=' + encodeURIComponent(path)),
   declineDebugInfo: () => req<DebugInfo>('POST', '/api/debuginfo/decline'),
-  loadDebugInfo: (path?: string, force?: boolean) => req<DebugInfo>('POST', '/api/debuginfo/load', { path, force }),
+  /** Loads in a server job; `onProgress` sees its phase until it is done. */
+  loadDebugInfo: async (path?: string, force?: boolean,
+                        onProgress?: (p: DebugLoadProgress) => void): Promise<DebugInfo> => {
+    await req<{ job: boolean }>('POST', '/api/debuginfo/load', { path, force });
+    for (;;) {
+      const j = await req<DebugLoadJob>('GET', '/api/debuginfo/job');
+      if (j.done) {
+        if (j.error) throw new Error(j.error);
+        return j.debugInfo!;
+      }
+      onProgress?.({ phase: j.phase ?? '', current: j.current ?? 0, total: j.total ?? 0, elapsed: j.elapsed ?? 0 });
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  },
+  cancelDebugLoad: () => req<{ ok: boolean }>('DELETE', '/api/debuginfo/job'),
   unloadDebugInfo: () => req<DebugInfo>('POST', '/api/debuginfo/unload'),
   setUserTypes: (text: string) =>
     req<{ declared: string[]; errors: { line: number; message: string }[]; library: string }>('POST', '/api/types/user', { text }),

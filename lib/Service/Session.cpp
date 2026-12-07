@@ -402,6 +402,49 @@ void Session::storeLift(const std::string &key, uint64_t addr,
   sqlite3_finalize(st);
 }
 
+std::string Session::fileStamp(const std::string &path) {
+  llvm::sys::fs::file_status stat;
+  if (llvm::sys::fs::status(path, stat))
+    return std::string();
+  return std::to_string(stat.getSize()) + ":" +
+         std::to_string(stat.getLastModificationTime().time_since_epoch().count());
+}
+
+std::optional<std::string> Session::cachedDebugImport(const std::string &identity,
+                                                      const std::string &key) const {
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return std::nullopt;
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db, "SELECT key, json FROM debug_import WHERE identity=?", -1, &st, nullptr);
+  sqlite3_bind_text(st, 1, identity.c_str(), -1, SQLITE_TRANSIENT);
+  std::optional<std::string> out;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    const char *k = reinterpret_cast<const char *>(sqlite3_column_text(st, 0));
+    if (k && key == k) {
+      const void *b = sqlite3_column_blob(st, 1);
+      int n = sqlite3_column_bytes(st, 1);
+      out = std::string(static_cast<const char *>(b ? b : ""), size_t(n));
+    }
+  }
+  sqlite3_finalize(st);
+  return out;
+}
+
+void Session::storeDebugImport(const std::string &identity, const std::string &key,
+                               const std::string &json) {
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return;
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO debug_import VALUES(?,?,?)", -1, &st, nullptr);
+  sqlite3_bind_text(st, 1, identity.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_blob(st, 3, json.data(), int(json.size()), SQLITE_TRANSIENT);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
 void Session::clearLifts() {
   std::lock_guard<std::mutex> g(dbMu);
   if (db)
@@ -559,6 +602,8 @@ void Session::openDatabase() {
          "CREATE TABLE IF NOT EXISTS lifts(key TEXT PRIMARY KEY, addr INTEGER,"
          " deps TEXT, json TEXT);"
          "CREATE TABLE IF NOT EXISTS extra(key TEXT PRIMARY KEY, json TEXT);"
+         "CREATE TABLE IF NOT EXISTS debug_import(identity TEXT PRIMARY KEY,"
+         " key TEXT, json BLOB);"
          "CREATE TABLE IF NOT EXISTS summaries(conv INTEGER, state INTEGER,"
          " addr INTEGER, int_args INTEGER, fp_args INTEGER, stack_args INTEGER,"
          " returns_rax INTEGER, complete INTEGER, source TEXT,"
@@ -566,15 +611,7 @@ void Session::openDatabase() {
   // Derived data (summaries, stored lifts) belongs to the exact bytes and
   // to the Kraftwerk build that computed it: drop it when either changed.
   // User annotations (names, comments, types, functions) stay.
-  auto stampOf = [](const std::string &path) {
-    llvm::sys::fs::file_status stat;
-    if (llvm::sys::fs::status(path, stat))
-      return std::string();
-    return std::to_string(stat.getSize()) + ":" +
-           std::to_string(stat.getLastModificationTime()
-                              .time_since_epoch()
-                              .count());
-  };
+  auto stampOf = [](const std::string &path) { return fileStamp(path); };
   // Stored lifts and summaries stay valid while the binary, the Kraftwerk
   // version and the format of stored lifts stay the same (not tied to the
   // executable: a rebuild must not throw away every stored lift; F5 lifts

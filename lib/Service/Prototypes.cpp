@@ -166,7 +166,11 @@ std::string RecordType::text() const {
   std::string s = (isUnion ? "union " : "struct ") + name + " { // " +
                   std::to_string(size) + " bytes\n";
   for (const RecordField &f : fields) {
-    s += "  " + f.type.spelling + " " + f.name + ";";
+    // A C declarator: "int [5]" f -> "int f[5]", "T *" p -> "T *p".
+    llvm::StringRef sp(f.type.spelling);
+    size_t br = sp.find('[');
+    llvm::StringRef base = sp.substr(0, br).rtrim(), dims = br == llvm::StringRef::npos ? "" : sp.substr(br);
+    s += "  " + base.str() + (base.ends_with("*") ? "" : " ") + f.name + dims.str() + ";";
     if (f.bitOffset >= 0) {
       s += " // +" + llvm::formatv("{0:x}", f.bitOffset / 8).str();
       if (f.bitOffset % 8)

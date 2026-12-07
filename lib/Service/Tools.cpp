@@ -661,7 +661,8 @@ std::vector<Tool> makeTools() {
                    os << "  load failed: " << e << "\n";
                  if (auto imp = ctx.session.debugImport()) {
                    os << "  loaded: " << imp->source << ": " << imp->functions() << " functions, "
-                      << imp->globals() << " globals\n";
+                      << imp->globals() << " globals"
+                      << (imp->cached ? " (from the project's cache)" : "") << "\n";
                    for (const std::string &w : imp->warnings)
                      os << "  warning: " << w << "\n";
                  }
