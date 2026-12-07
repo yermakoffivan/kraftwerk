@@ -616,6 +616,79 @@ std::vector<Tool> makeTools() {
                  return out;
                }});
 
+  t.push_back({"define_types",
+               "Set the project's own C declarations (struct, union, enum, "
+               "typedef, function prototypes, #define NAME <integer>, #pragma "
+               "pack), replacing the previous ones. They overlay the platform "
+               "types: lifts, the pseudo C and the type lookups use them, and "
+               "apply_type can name them. Without 'text', shows the current "
+               "declarations. Declarations with errors are skipped and reported.",
+               schema({{"text", prop("string", "C declarations (the whole set)")}}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 if (!a.get("text"))
+                   {
+                     std::string cur = ctx.session.userTypes();
+                     return cur.empty() ? std::string("no user types\n") : cur + "\n";
+                   }
+                 CDeclResult r = ctx.session.setUserTypes(argStr(a, "text"));
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 os << "declared " << r.declared.size() << ":";
+                 for (const std::string &d : r.declared)
+                   os << " " << d;
+                 os << "\n";
+                 for (const CDeclError &e : r.errors)
+                   os << "line " << e.line << ": error: " << e.message << "\n";
+                 return out;
+               }});
+
+  t.push_back({"apply_type",
+               "Apply a type: a prototype to a function ('target' its address "
+               "or name, 'decl' e.g. 'int check(const char *key, unsigned n)'; "
+               "a name in it renames the function), a type to a global "
+               "('target' global:ADDR or global:NAME, 'decl' a type name such as 'struct "
+               "config', 'var' its name) or to a stack variable ('target' "
+               "local:FUNC:OFFSET, OFFSET from the stack pointer on entry as in "
+               "local_68 -> -68). Record types name the object's fields in the "
+               "pseudo C. An empty 'decl' removes the type. Without arguments, "
+               "lists the applied types.",
+               schema({{"target", prop("string", "function address or name, global:ADDR or local:FUNC:OFFSET")},
+                       {"decl", prop("string", "prototype or type name; empty removes")},
+                       {"var", prop("string", "the variable's name (globals, locals)")}}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 std::string target = argStr(a, "target");
+                 if (target.empty()) {
+                   std::string out;
+                   for (const auto &[k, v] : ctx.session.appliedTypes())
+                     out += k + "  " + v.decl + (v.var.empty() ? "" : "  " + v.var) + "\n";
+                   return out.empty() ? std::string("no applied types\n") : out;
+                 }
+                 std::string key = target;
+                 llvm::StringRef tr(target);
+                 if (!tr.starts_with("global:") && !tr.starts_with("local:") && !tr.starts_with("func:")) {
+                   auto addr = ctx.session.addressOf(target);
+                   if (!addr)
+                     return "unknown function '" + target + "'\n";
+                   key = "func:" + llvm::utohexstr(*addr, true);
+                 } else if (tr.starts_with("global:")) {
+                   // global:NAME with a symbol or name.
+                   uint64_t v = 0;
+                   llvm::StringRef g = tr.drop_front(7);
+                   if (g.consume_front("0x"), g.getAsInteger(16, v))
+                     if (auto addr = ctx.session.addressOf(tr.drop_front(7).str()))
+                       key = "global:" + llvm::utohexstr(*addr, true);
+                 } else if (tr.starts_with("local:")) {
+                   // local:NAME:OFF with a function name.
+                   auto [f, off] = tr.drop_front(6).split(':');
+                   if (auto addr = ctx.session.addressOf(f.str()))
+                     key = "local:" + llvm::utohexstr(*addr, true) + ":" + off.str();
+                 }
+                 std::string err = ctx.session.applyType(key, argStr(a, "decl"), argStr(a, "var"));
+                 if (!err.empty())
+                   return "error: " + err + "\n";
+                 return std::string(argStr(a, "decl").empty() ? "removed " : "applied ") + key + "\n";
+               }});
+
   t.push_back({"lookup_prototype",
                "C prototype of a function from the platform headers (Windows "
                "API and CRT for PE files, glibc for ELF) or from a C++ mangled "

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, big, hex, type RecentFile } from '../api';
+import { SetTypeDialog, UserTypesDialog } from './TypeDialogs';
 import {
   clearLiftCache, comment, getState, loadSession, navigate, refreshFunctions, rename,
   setState, setStatus, useStore, displayName, pollNaming, renameVariable, shownName } from '../store';
 
-function Modal({ title, children, onClose }: { title: string; children: React.ReactNode; onClose: () => void }) {
+export function Modal({ title, children, onClose }: { title: string; children: React.ReactNode; onClose: () => void }) {
   return (
     <div className="modal-back" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
          onKeyDown={(e) => { if (e.key === 'Escape') onClose(); e.stopPropagation(); }}>
@@ -349,5 +350,7 @@ export function Dialogs() {
     case 'agentSettings': return <AgentSettingsDialog />;
     case 'nameAll': return getState().session?.kind === 'js' ? <NameAllJsDialog /> : <NameAllDialog />;
     case 'nameAllDex': return <NameAllDexDialog />;
+    case 'setType': return <SetTypeDialog addr={d.addr ?? getState().cursor ?? 0n} />;
+    case 'userTypes': return <UserTypesDialog />;
   }
 }

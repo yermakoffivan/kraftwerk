@@ -90,7 +90,7 @@ static llvm::cl::opt<std::string> oneTool(
     "tool", llvm::cl::desc("run one agent tool on BINARY and print its output"));
 static llvm::cl::opt<std::string> oneToolArgs(
     "tool-args", llvm::cl::init("{}"),
-    llvm::cl::desc("JSON arguments for --tool"));
+    llvm::cl::desc("JSON arguments for --tool (@FILE: read from FILE)"));
 static llvm::cl::opt<std::string> oneCfg(
     "cfg", llvm::cl::desc("print the graph view's basic blocks of this "
                           "function (address or name) as JSON and exit"));
@@ -3243,11 +3243,18 @@ void addRoutes(httplib::Server &svr) {
       return false;
     });
     json::Array arr;
-    for (Item &it : items)
+    for (Item &it : items) {
+      json::Object o{{"name", it.name}, {"kind", it.kind}};
       if (it.imported)
-        arr.push_back(json::Object{{"name", std::move(it.name)}, {"kind", it.kind}, {"imported", true}});
-      else
-        arr.push_back(json::Object{{"name", std::move(it.name)}, {"kind", it.kind}});
+        o["imported"] = true;
+      // The project's own declarations (a user overlay).
+      TypeLibrary::Kind k = llvm::StringRef(it.kind) == "func" ? TypeLibrary::Func
+                            : llvm::StringRef(it.kind) == "type" ? TypeLibrary::Type
+                                                                 : TypeLibrary::Consts;
+      if (lib->baseLibrary() && lib->own(k, it.name))
+        o["user"] = true;
+      arr.push_back(std::move(o));
+    }
     json::Array sources;
     for (const std::string &src : lib->sources())
       sources.push_back(src);
@@ -3258,6 +3265,65 @@ void addRoutes(httplib::Server &svr) {
                                  {"type", int64_t(lib->count(TypeLibrary::Type))},
                                  {"consts", int64_t(lib->count(TypeLibrary::Consts))}};
     sendJson(res, std::move(out));
+  });
+
+  // The project's user types (Session.h): its C declarations and the
+  // applied types.
+  // GET /api/types/user -> {text, applied: [{key, decl, var}], library}
+  svr.Get("/api/types/user", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    if (!s) {
+      sendError(res, "no binary open", 400);
+      return;
+    }
+    json::Array applied;
+    for (const auto &[k, a] : s->appliedTypes())
+      applied.push_back(json::Object{{"key", k}, {"decl", a.decl}, {"var", a.var}});
+    sendJson(res, json::Object{{"text", s->userTypes()},
+                               {"applied", std::move(applied)},
+                               {"library", s->typeLibraryName()}});
+  });
+  // POST /api/types/user {text} -> {declared, errors: [{line, message}]}
+  svr.Post("/api/types/user", [](const httplib::Request &req, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    auto body = json::parse(req.body);
+    const json::Object *o = body ? body->getAsObject() : nullptr;
+    if (!body)
+      llvm::consumeError(body.takeError());
+    if (!s || !o) {
+      sendError(res, !s ? "no binary open" : "bad request", 400);
+      return;
+    }
+    CDeclResult r = s->setUserTypes(o->getString("text").value_or("").str());
+    json::Array declared, errors;
+    for (const std::string &d : r.declared)
+      declared.push_back(d);
+    for (const CDeclError &e : r.errors)
+      errors.push_back(json::Object{{"line", int64_t(e.line)}, {"message", e.message}});
+    sendJson(res, json::Object{{"declared", std::move(declared)},
+                               {"errors", std::move(errors)},
+                               {"library", s->typeLibraryName()}});
+  });
+  // POST /api/types/apply {key: func:ADDR | global:ADDR | local:FUNC:OFF,
+  // decl, var} (empty decl removes) -> {key} or an error
+  svr.Post("/api/types/apply", [](const httplib::Request &req, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    auto body = json::parse(req.body);
+    const json::Object *o = body ? body->getAsObject() : nullptr;
+    if (!body)
+      llvm::consumeError(body.takeError());
+    if (!s || !o) {
+      sendError(res, !s ? "no binary open" : "bad request", 400);
+      return;
+    }
+    std::string key = o->getString("key").value_or("").str();
+    std::string err = s->applyType(key, o->getString("decl").value_or("").str(),
+                                   o->getString("var").value_or("").str());
+    if (!err.empty()) {
+      sendError(res, err, 400);
+      return;
+    }
+    sendJson(res, json::Object{{"key", key}, {"library", s->typeLibraryName()}});
   });
 
   // One entry: its C text, header, notes, the library types its text
@@ -4416,6 +4482,15 @@ int main(int argc, char **argv) {
   kraftwerk::installCopyrightVersion();
   llvm::cl::ParseCommandLineOptions(
       argc, argv, kraftwerk::withCopyright("Kraftwerk Studio server\n").c_str());
+  // --tool-args=@FILE: the JSON from a file (long texts, tests).
+  if (llvm::StringRef(oneToolArgs).starts_with("@")) {
+    auto buf = llvm::MemoryBuffer::getFile(oneToolArgs.substr(1));
+    if (!buf) {
+      llvm::errs() << "--tool-args: cannot read " << oneToolArgs.substr(1) << "\n";
+      return 1;
+    }
+    oneToolArgs = (*buf)->getBuffer().str();
+  }
   initializeLiftPipeline();
   service::Session::setOpenAsSnapshot(snapshotOpt);
   BinaryImage::setPreferredSlice(sliceOpt);

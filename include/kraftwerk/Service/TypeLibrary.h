@@ -31,10 +31,19 @@ namespace kraftwerk::service {
 /// The type library for a binary's platform and architecture
 /// ("windows-x64", "linux-x86", "macos-arm64"; see TypeLibrary::get).
 std::string typeLibraryName(const BinaryImage &image);
+/// The platform library's name, whatever the image is routed to.
+std::string platformLibraryName(const BinaryImage &image);
+/// Routes an image to another registered library (a project's user types
+/// over its platform library, see TypeLibrary::overlay); empty restores the
+/// platform library. typeLibraryName (and so PrototypeDB::forImage) follow.
+void setTypeLibraryFor(const BinaryImage *image, const std::string &name);
 
 class TypeLibrary {
 public:
-  enum Kind { Type, Func, Consts, Const, Umbrella, NumKinds };
+  /// Applied: types the user applied to the binary ("func:401000" a
+  /// function's prototype, "global:402010" / "local:401000:-58" a global's
+  /// or stack variable's type and name; user overlays only).
+  enum Kind { Type, Func, Consts, Const, Umbrella, Applied, NumKinds };
 
   /// An embedded library by name ("windows-x64", "linux-x86", ...); null if
   /// there is none or it does not load.
@@ -43,6 +52,18 @@ public:
   static std::vector<std::string> available();
   /// Parses a library from its text (tests and tools).
   static std::unique_ptr<TypeLibrary> fromText(std::string text, std::string name);
+  /// A library of `entries` (lines without a header) over `base`: lookups
+  /// see its own entries first, then the base's.
+  static std::unique_ptr<TypeLibrary> overlay(std::string entries, const TypeLibrary &base,
+                                              std::string name);
+  /// Registers a library under its name for get() (kept for the process's
+  /// lifetime: lifts in flight may hold it).
+  static const TypeLibrary *add(std::unique_ptr<TypeLibrary> lib);
+  /// The library an overlay lies over (null for a platform library).
+  const TypeLibrary *baseLibrary() const { return base; }
+  /// Whether an entry is one of this library's own lines (for an overlay,
+  /// a user entry).
+  bool own(Kind k, llvm::StringRef name) const { return index[k].count(name) != 0; }
 
   const std::string &name() const { return libName; }
   const std::string &platform() const { return platformName; }
@@ -59,7 +80,7 @@ public:
   /// `substring` those containing it (ignoring case); at most `limit`.
   std::vector<std::string> names(Kind k, llvm::StringRef filter,
                                  unsigned limit, bool substring = false) const;
-  size_t count(Kind k) const { return index[k].size(); }
+  size_t count(Kind k) const { return index[k].size() + (base ? base->count(k) : 0); }
 
   //===--- Type expressions ----------------------------------------------===//
 
@@ -103,6 +124,7 @@ private:
   std::string libName, platformName, archName, loadError;
   std::vector<std::string> sourceNames;
   unsigned pointer = 8;
+  const TypeLibrary *base = nullptr;
   std::string data;
   std::map<llvm::StringRef, llvm::StringRef> index[NumKinds];
   mutable std::mutex mu;

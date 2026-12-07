@@ -942,6 +942,8 @@ class Printer {
           const llvm::Value *v = shiftOf(llvm::dyn_cast<llvm::BinaryOperator>(xo->getOperand(0)));
           if (v && mask % scale == 0)
             return Paren(Value(v), kBitAnd) + " & " + Hex(mask / scale);
+          if (scale == 1)
+            return Value(x).s;  // bytes: the masked index itself
           return std::nullopt;
         }
         if (scale == 1)
@@ -1329,8 +1331,16 @@ class Printer {
         off = k->getSExtValue();
         x = add->getOperand(0);
       }
-    if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(x); pi && pi->getOperand(0) == stack_base)
-      return off;
+    if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(x)) {
+      if (pi->getOperand(0) == stack_base)
+        return off;
+      // ptrtoint(gep(stack, C)): a named object's address (nameStructArgs).
+      if (auto *g = llvm::dyn_cast<llvm::GEPOperator>(pi->getOperand(0))) {
+        llvm::APInt go(64, 0);
+        if (g->getPointerOperand() == stack_base && g->accumulateConstantOffset(DL, go))
+          return off + go.getSExtValue();
+      }
+    }
     return std::nullopt;
   }
   // A stack address as an integer: ptrtoint(stack) [+ C].
@@ -1344,8 +1354,16 @@ class Printer {
         off = k->getSExtValue();
         x = add->getOperand(0);
       }
-    if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(x); pi && pi->getOperand(0) == stack_base)
-      return off;
+    if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(x)) {
+      if (pi->getOperand(0) == stack_base)
+        return off;
+      // ptrtoint(gep(stack, C)): a named object's address (nameStructArgs).
+      if (auto *g = llvm::dyn_cast<llvm::GEPOperator>(pi->getOperand(0))) {
+        llvm::APInt go(64, 0);
+        if (g->getPointerOperand() == stack_base && g->accumulateConstantOffset(DL, go))
+          return off + go.getSExtValue();
+      }
+    }
     return std::nullopt;
   }
   const Local *LocalAt(const llvm::Value *p) const {
@@ -3917,8 +3935,28 @@ std::string Printer::Print() {
   }
   for (auto &bb : F)  // Kraftwerk: struct objects it named, and where they are
     for (auto &i : bb)
-      if (auto n = StructName(&i); n && !IsField(*n))
-        out << "    // " << *n << ": at " << Compute(&i).s << "\n";
+      if (auto n = StructName(&i); n && !IsField(*n)) {
+        // Its record and, on the own stack, the slot name (local_68: the
+        // offset apply_type takes, -68).
+        std::string type;
+        if (const llvm::MDNode *md = i.getMetadata("kraftwerk.record"))
+          if (auto *r = md->getNumOperands() ? llvm::dyn_cast<llvm::MDString>(md->getOperand(0)) : nullptr) {
+            // A typedef by its name, a tag as "struct X".
+            std::string rn = r->getString().str();
+            const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+            const kraftwerk::service::RecordType *rec = types ? types->record(rn) : nullptr;
+            type = lib && lib->definition(rn) ? rn : (rec && rec->isUnion ? "union " : "struct ") + rn;
+          }
+        std::string slot;
+        if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(&i))
+          if (auto *k = g->getNumIndices() == 1 ? llvm::dyn_cast<llvm::ConstantInt>(g->getOperand(1)) : nullptr;
+              k && llvm::isa<llvm::AllocaInst>(g->getPointerOperand()) && entry_rsp > k->getSExtValue())
+            slot = " (local_" + llvm::utohexstr(uint64_t(entry_rsp - k->getSExtValue()), true) + ")";
+        if (!type.empty())  // declared, where it lives as a comment
+          out << "    " << type << " " << *n << ";  // at " << Compute(&i).s << slot << "\n";
+        else
+          out << "    // " << *n << ": at " << Compute(&i).s << slot << "\n";
+      }
   if (multi) {
     for (auto &[t, ns] : decls) {
       out << DeclList(t, ns);

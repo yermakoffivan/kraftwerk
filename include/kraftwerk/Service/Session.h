@@ -11,6 +11,7 @@
 #define KRAFTWERK_SERVICE_SESSION_H
 
 #include "kraftwerk/Service/TypeLibrary.h"
+#include "kraftwerk/Service/CDecl.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Service/CallSummary.h"
 #include "kraftwerk/Service/Disassembler.h"
@@ -170,6 +171,35 @@ public:
   std::string extra(const std::string &key) const;
   void setExtra(const std::string &key, const std::string &json);
 
+  //===--- User types (docs/types-design.md, Phase 7) -------------------===//
+  // The project's C declarations and the types applied to functions,
+  // globals and stack variables, kept in the project database (extra
+  // "user_types" and "applied_types") and served as an overlay of the
+  // platform library: typeLibraryName() then names the overlay, and
+  // PrototypeDB::forImage sees it (functionAt, globalAt, localsOf).
+  std::string userTypes() const;
+  /// Replaces the C declarations: the declarations that parse are kept,
+  /// errors returned; stored lifts and summaries are dropped.
+  service::CDeclResult setUserTypes(const std::string &text);
+  /// Applies a type: "func:ADDR" a prototype ("int check(char *key)"; a
+  /// name other than sub_ADDR also renames the function), "global:ADDR" or
+  /// "local:FUNC:OFFSET" (from the stack pointer on entry, "-58") a type
+  /// name and a variable name. An empty `decl` removes it. Returns the
+  /// error if it does not parse (nothing changes then).
+  std::string applyType(const std::string &key, const std::string &decl,
+                        const std::string &var = "");
+  struct AppliedType {
+    std::string decl, var;
+  };
+  std::map<std::string, AppliedType> appliedTypes() const;
+
+private:
+  /// Builds and registers the overlay, routes the images to it.
+  void rebuildUserTypes();
+  std::string userLibrary; // registered overlay name (empty: none)
+  mutable std::mutex typesMu;
+
+public:
   //===--- Indexes ------------------------------------------------------===//
   /// Every known function with its extent (built on first use).
   std::vector<FunctionInfo> functions();

@@ -129,7 +129,9 @@ export interface State {
   summaries: Map<string, Summary>;
   analysis: AnalysisStatus | null;
   naming: NamingStatus | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar'; addr?: bigint; word?: string };
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes'; addr?: bigint; word?: string };
+  /** Bumped when the user types change (the Types pane searches again). */
+  typesVersion: number;
 }
 
 const savedTheme = (() => {
@@ -184,6 +186,7 @@ let state: State = {
   analysis: null,
   naming: null,
   dialog: null,
+  typesVersion: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -505,6 +508,16 @@ export async function renameVariable(func: bigint, from: string, to: string): Pr
   if (!out.startsWith('renamed') || out.includes('not renamed:')) return out.replace(/^error:\s*/, '');
   reloadLift();
   return null;
+}
+
+/** After the user types changed: stored lifts are gone on the server,
+ *  names may have changed (a prototype renames its function). */
+export async function userTypesChanged() {
+  setState({ typesVersion: state.typesVersion + 1 });
+  await refreshAnnotations();
+  await refreshFunctions();
+  clearLiftCache();
+  if (state.lift) void liftCurrent(true);
 }
 
 export async function comment(addr: bigint, text: string) {

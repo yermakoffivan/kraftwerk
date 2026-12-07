@@ -97,6 +97,7 @@ Session::open(const std::string &path) {
   }
   s->current = std::make_shared<const BinaryImage>(s->original);
   s->openDatabase();
+  s->rebuildUserTypes();
   return s;
 }
 
@@ -128,6 +129,8 @@ llvm::Expected<LoaderRun> Session::runLoader(const EmulateOptions &opts,
     applyLoaderRun(*img, *run);
     std::lock_guard<std::mutex> g(mu);
     current = std::move(img);
+    if (!userLibrary.empty())
+      setTypeLibraryFor(current.get(), userLibrary);
     loader = *run;
     imageState = 1; // summaries of the emulated state are kept apart
   }
@@ -505,6 +508,9 @@ void Session::setExtra(const std::string &key, const std::string &json) {
 //===----------------------------------------------------------------------===//
 
 Session::~Session() {
+  setTypeLibraryFor(&original, "");
+  if (current)
+    setTypeLibraryFor(current.get(), "");
   std::lock_guard<std::mutex> g(dbMu);
   if (db)
     sqlite3_close(db);
@@ -562,7 +568,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 4; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes
+  constexpr int kLiftFormat = 5; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {

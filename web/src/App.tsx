@@ -111,7 +111,8 @@ function defaultLayout(a: DockviewApi) {
  *  mba= set the lift options first; demangle=1|0 shows C++ names demangled
  *  (or not). type=KIND:NAME opens a Types entry. theme=ID is applied at
  *  startup. selfcontained=1|0 switches the pseudo C's self-contained form
- *  (read by the Output pane). */
+ *  (read by the Output pane). dialog=usertypes opens the User types
+ *  editor. */
 function openDeepLink() {
   const q = new URLSearchParams(location.search);
   const opts: Record<string, unknown> = {};
@@ -138,6 +139,8 @@ function openDeepLink() {
   }
   const fn = q.get('fn');
   if (fn) openFunction(big(fn));
+  // dialog=usertypes opens the User types editor.
+  if (q.get('dialog') === 'usertypes') setState({ dialog: { kind: 'userTypes' } });
   // ?cve=ID (or ?cve_advisory=FILE.json&cve_patch=FILE.patch): run a CVE
   // check and show its markers.
   if (q.has('cve') || q.has('cve_advisory')) {
@@ -187,6 +190,7 @@ export function App() {
         setState({ dialog: { kind: 'rename', addr: s.func ? big(s.func.addr) : s.cursor } });
       } else if (e.key === 'N' && s.cursor !== null) { e.preventDefault(); setState({ dialog: { kind: 'rename', addr: s.cursor } }); }
       else if (e.key === ';' && s.cursor !== null) { e.preventDefault(); setState({ dialog: { kind: 'comment', addr: s.cursor } }); }
+      else if (e.key === 'y' && s.cursor !== null) { e.preventDefault(); setState({ dialog: { kind: 'setType', addr: s.cursor } }); }
       else if (e.key === 'x') { e.preventDefault(); openXrefs(); dock.current?.getPanel('xrefs')?.api.setActive(); }
       else if (e.key === ' ') {
         // Space switches between the disassembly view and the graph.

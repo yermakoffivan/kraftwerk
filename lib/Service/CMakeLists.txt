@@ -55,6 +55,8 @@ add_mlir_library(KraftwerkService
   Prototypes.cpp
   PseudoC.cpp
   SelfContainedC.cpp
+  CDecl.cpp
+  SessionTypes.cpp
   TypeLibrary.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c
   Session.cpp

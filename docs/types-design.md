@@ -312,12 +312,48 @@ through stack and global objects, types of non-library calls in the
 pseudo C (own functions' parameter types as evidence), pointer types with `*`, `p->arr[i]` and nested structs,
 the self-contained option.
 
-## Phase 7 (later): editing
+## Phase 7: editing (done)
 
-- Apply a type to a function signature, a global or a stack variable
-  (project database; wins over everything).
-- User types from C text: a small parser for struct / union / enum /
-  typedef / prototype declarations (the LLVM build has no clang libraries).
+- User types from C text (`lib/Service/CDecl.cpp`, `parseCDeclarations`): a
+  recursive-descent parser for struct / union / enum (with `: type`) /
+  typedef / prototype declarations and `#define NAME <integer expression>`
+  (`sizeof`, casts, enumerators and library constants in expressions),
+  `#pragma pack(push/pop/N)`, bit-fields (SysV packing; MSVC's on Windows),
+  anonymous members, arrays, function pointers, SAL annotations, calling
+  conventions and attributes skipped. Types resolve against the library
+  (and `<stdint.h>` names or builtins it lacks); layouts use its sizes and
+  match clang's (`test/Inputs/user-types-layout.c`). Each entry is added to
+  an overlay at once, so later declarations see it. A declaration with an
+  error is skipped to its `;` and reported with its line.
+- The overlay (`TypeLibrary::overlay`): a library of user lines over the
+  platform library (own entries first, then the base's; `names`, `count`,
+  `includeFor` merged), registered under `PLATFORM+user.N` and routed to
+  the session's images (`setTypeLibraryFor`), so `typeLibraryName(image)`,
+  `PrototypeDB::forImage`, the Types pane, the pseudo C and the
+  self-contained view all see it without further plumbing.
+  `platformLibraryName` gives the platform's.
+- Applied types (`Session::applyType`, kind `applied` in the overlay):
+  `func:ADDR` a prototype (`PrototypeDB::functionAt`; `ownPrototype`
+  prefers it, so the function's signature, its callers' typed calls and
+  their pseudo C follow; a name in it renames the function),
+  `global:ADDR` / `local:FUNC:OFFSET` a type and a variable name
+  (`appliedGlobals`, `appliedLocals`; the offset from the entry stack
+  pointer, as the printer's `local_30` is -30). Record types become the
+  objects `nameStructArgs` names (like those passed to typed calls; the
+  user's type wins at the same place): fields, array elements at variable
+  indexes, and integer uses of the address (`(uint64_t)&cfg`).
+- Kept in the project database as source text (extra `user_types`,
+  `applied_types`) and compiled again on open and on every change, so
+  applied types follow edited declarations; a change drops stored lifts
+  and summaries. Agent tools `define_types` and `apply_type`; API
+  `/api/types/user` (GET, POST) and `/api/types/apply`; Studio `y` (Set
+  type) and the User types editor.
+- The pseudo C defines the project's types it uses after the #includes
+  (`makeSelfContained(..., userOnly)`: the overlay's own entries; the full
+  self-contained view skips what the text defines already). Stack objects
+  with a record are declared (`config_t cfg;  // at stack + 0xff88
+  (local_30)`), which names the offset to apply.
+- Test: `test/Service/user-types.test`. Lift-format 5.
 
 ## Order and milestones
 

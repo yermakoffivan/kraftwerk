@@ -61,8 +61,10 @@ export interface ImportInfo { slot: Hex; dll: string; name: string; refs: number
 export type TypeKind = 'func' | 'type' | 'consts';
 export interface TypeSearch {
   library: string; available: string[]; sources?: string[]; error?: string; more?: boolean;
-  counts?: Record<TypeKind, number>; items: { name: string; kind: TypeKind; imported?: boolean }[];
+  counts?: Record<TypeKind, number>; items: { name: string; kind: TypeKind; imported?: boolean; user?: boolean }[];
 }
+export interface AppliedType { key: string; decl: string; var: string }
+export interface UserTypes { text: string; applied: AppliedType[]; library: string }
 export interface TypeParam { name: string; type?: string; dir?: 'in' | 'out' | 'inout'; opt?: boolean; consts?: string }
 export interface TypeEntry {
   name: string; kind: TypeKind; library: string; text: string; header?: string; include?: string;
@@ -216,6 +218,12 @@ export const api = {
     req<{ text: string; addrs: string[] }>('POST', '/api/pseudo/self-contained', { text, addrs }),
   types: (filter: string, kind = '', library = '') =>
     req<TypeSearch>('GET', `/api/types?filter=${encodeURIComponent(filter)}&kind=${kind}&library=${encodeURIComponent(library)}`),
+  /** The project's user types: its C declarations and applied types. */
+  userTypes: () => req<UserTypes>('GET', '/api/types/user'),
+  setUserTypes: (text: string) =>
+    req<{ declared: string[]; errors: { line: number; message: string }[]; library: string }>('POST', '/api/types/user', { text }),
+  /** key: func:ADDR | global:ADDR | local:FUNC:OFFSET; an empty decl removes. */
+  applyType: (key: string, decl: string, v = '') => req<{ key: string }>('POST', '/api/types/apply', { key, decl, var: v }),
   typeEntry: (kind: TypeKind, name: string, library = '') =>
     req<TypeEntry>('GET', `/api/types/entry?kind=${kind}&name=${encodeURIComponent(name)}&library=${encodeURIComponent(library)}`),
   imports: () => req<{ imports: ImportInfo[] }>('GET', '/api/imports').then((r) => {

@@ -7,6 +7,7 @@
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/PseudoC.h"
+#include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Service/LLVMMBA.h"
 
 #include "kraftwerk/Conversion/Passes.h"
@@ -696,6 +697,9 @@ std::optional<Prototype> ownPrototype(const BinaryImage &image, uint64_t addr,
                                       x86::Convention conv) {
   if (conv == x86::Convention::None)
     return std::nullopt;
+  // A prototype the user applied wins.
+  if (auto user = PrototypeDB::forImage(image).functionAt(addr))
+    return user;
   auto sym = image.symbolAt(addr);
   if (!sym || sym->empty())
     return std::nullopt;
@@ -2196,7 +2200,43 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
 /// after the struct and its fields: `%_STARTUPINFOW.cb = getelementptr i8,
 /// ptr %stack, i64 N`. Only names change. Returns the number of named
 /// values.
-unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
+/// A call's prototype: the library's, else the one the lift kept on the
+/// declaration (an own function's, kraftwerk.proto).
+static std::optional<Prototype> calleePrototype(const PrototypeDB &db, const llvm::Function &callee) {
+  if (auto p = db.function(callee.getName()))
+    return p;
+  if (!callee.hasFnAttribute("kraftwerk.proto"))
+    return std::nullopt;
+  auto v = llvm::json::parse(callee.getFnAttribute("kraftwerk.proto").getValueAsString());
+  if (!v) {
+    llvm::consumeError(v.takeError());
+    return std::nullopt;
+  }
+  const llvm::json::Object *o = v->getAsObject();
+  const llvm::json::Array *ps = o ? o->getArray("params") : nullptr;
+  if (!ps)
+    return std::nullopt;
+  Prototype p;
+  p.name = callee.getName().str();
+  for (const llvm::json::Value &pv : *ps) {
+    const llvm::json::Object *po = pv.getAsObject();
+    std::string sp = po ? po->getString("type").value_or("").str() : "";
+    CType t;
+    t.spelling = sp;
+    t.pointer = llvm::StringRef(sp).ends_with("*");
+    if (!t.pointer)
+      if (auto td = db.typedefOf(sp))
+        t.pointer = td->pointer;
+    p.params.push_back({po ? po->getString("name").value_or("").str() : "", t});
+  }
+  return p;
+}
+
+/// `mainName` is the lifted function (at `entry`, its stack pointer on
+/// entry at `entrySp` in its frame): it also gets the stack variables and
+/// globals the user typed.
+unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef mainName = "",
+                        uint64_t entry = 0, int64_t entrySp = 0) {
   unsigned named = 0;
   for (llvm::Function &f : m) {
     if (f.isDeclaration())
@@ -2242,7 +2282,7 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
       llvm::Function *callee = c ? c->getCalledFunction() : nullptr;
       if (!callee || !callee->isDeclaration())
         continue;
-      auto proto = db.function(callee->getName());
+      auto proto = calleePrototype(db, *callee);
       if (!proto)
         continue;
       for (unsigned a = 0; a < c->arg_size() && a < proto->params.size(); ++a) {
@@ -2281,6 +2321,32 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
                         rec->name + (n ? std::to_string(n + 1) : "")});
       }
     }
+    // Stack variables of record type the user applied: objects at their
+    // offset from the entry stack pointer.
+    if (f.getName() == mainName)
+      if (llvm::AllocaInst *frame = [&]() -> llvm::AllocaInst * {
+            for (llvm::Instruction &i : f.getEntryBlock())
+              if (auto *al = llvm::dyn_cast<llvm::AllocaInst>(&i); al && al->getName() == "stack")
+                return al;
+            return nullptr;
+          }())
+        for (const PrototypeDB::AppliedVar &v : db.appliedLocals(entry)) {
+          if (!v.rec || v.rec->fields.empty())
+            continue;
+          int64_t off = entrySp + v.offset;
+          bool dup = false;
+          for (Obj &o : objs)
+            if (o.base == frame && o.off == off) {
+              o.rec = v.rec; // the user's type wins
+              if (!v.var.empty())
+                o.var = v.var;
+              dup = true;
+            }
+          if (!dup)
+            objs.push_back({frame, off, v.rec,
+                            v.var.empty() ? v.rec->name + "_" + llvm::utohexstr(uint64_t(-v.offset), true)
+                                          : v.var});
+        }
     // Globals passed as struct pointers (a constant address): a named
     // external object, and constant addresses inside it as named fields.
     struct GlobalObj {
@@ -2301,7 +2367,7 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
       llvm::Function *callee = c ? c->getCalledFunction() : nullptr;
       if (!callee || !callee->isDeclaration())
         continue;
-      auto proto = db.function(callee->getName());
+      auto proto = calleePrototype(db, *callee);
       if (!proto)
         continue;
       for (unsigned a = 0; a < c->arg_size() && a < proto->params.size(); ++a) {
@@ -2336,6 +2402,28 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
         }
         globals.push_back({*addr, rec, gv});
       }
+    }
+    // Globals of record type the user applied (their name, or the
+    // record's with the address).
+    for (const PrototypeDB::AppliedVar &v : db.appliedGlobals()) {
+      if (!v.rec || v.rec->fields.empty())
+        continue;
+      std::string gname = v.var.empty() ? v.rec->name + "_" + llvm::utohexstr(v.addr, true) : v.var;
+      llvm::GlobalVariable *gv = m.getGlobalVariable(gname);
+      if (!gv)
+        gv = new llvm::GlobalVariable(
+            m, llvm::ArrayType::get(llvm::Type::getInt8Ty(m.getContext()), v.rec->size), false,
+            llvm::GlobalValue::ExternalLinkage, nullptr, gname);
+      gv->setMetadata("kraftwerk.struct",
+                      llvm::MDNode::get(m.getContext(),
+                                        {llvm::MDString::get(m.getContext(), v.rec->fieldAt(0))}));
+      gv->setMetadata("kraftwerk.record",
+                      llvm::MDNode::get(m.getContext(),
+                                        {llvm::MDString::get(m.getContext(), v.rec->name),
+                                         llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                                             llvm::Type::getInt64Ty(m.getContext()), v.addr))}));
+      llvm::erase_if(globals, [&](const GlobalObj &g) { return g.addr == v.addr; });
+      globals.push_back({v.addr, v.rec, gv});
     }
     for (llvm::Instruction &i : llvm::instructions(f))
       for (llvm::Use &u : i.operands()) {
@@ -2374,6 +2462,36 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
       }
     if (objs.empty())
       continue;
+    // Each object's address as an instruction of its own (offset 0: what
+    // the printer names, and the base of elements at variable indexes),
+    // also where the address is used as an integer (passed to an untyped
+    // callee: (uint64_t)&obj).
+    for (const Obj &o : objs) {
+      llvm::GetElementPtrInst *base = nullptr;
+      for (llvm::Instruction &i : f.getEntryBlock())
+        if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(&i))
+          if (auto so = stackOffset(g); so && so->first == o.base && so->second == o.off)
+            base = g;
+      if (!base) {
+        llvm::IRBuilder<> b(o.base->getNextNode());
+        base = llvm::cast<llvm::GetElementPtrInst>(
+            b.CreateInBoundsGEP(b.getInt8Ty(), o.base, b.getInt64(o.off)));
+      }
+      std::vector<llvm::Instruction *> asInt;
+      for (llvm::Instruction &i : llvm::instructions(f))
+        if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(&i);
+            add && add->getOpcode() == llvm::Instruction::Add)
+          if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(add->getOperand(0));
+              pi && pi->getOperand(0) == o.base)
+            if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1));
+                k && k->getSExtValue() == o.off)
+              asInt.push_back(add);
+      for (llvm::Instruction *add : asInt) {
+        llvm::IRBuilder<> b(add);
+        add->replaceAllUsesWith(b.CreatePtrToInt(base, add->getType()));
+        add->eraseFromParent();
+      }
+    }
     for (llvm::Instruction &i : llvm::instructions(f)) {
       if (!llvm::isa<llvm::GetElementPtrInst>(i))
         continue;
@@ -3961,7 +4079,11 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     if (csig && conv && *conv != x86::Convention::None) {
       retypeFPParams(*optMod, name);
       pointerParamGEPs(*optMod, name, csig->paramTypes, PrototypeDB::forImage(image));
-      nameStructArgs(*optMod, PrototypeDB::forImage(image));
+      // The entry stack pointer in the C view's frame (addCWrapper).
+      unsigned push = image.arch() == BinaryImage::Arch::X86_64 ? 8
+                      : image.arch() == BinaryImage::Arch::X86_32 ? 4 : 0;
+      nameStructArgs(*optMod, PrototypeDB::forImage(image), name, req.addr,
+                     int64_t(0x10000 - 64 - push));
     }
     // Pseudo C of the C view (printer from remill-ir2c), before printLLVM
     // strips the debug lines that give its lines their addresses.
@@ -4004,6 +4126,11 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
               pc.text.replace(pos, from.size(), to);
           }
         }
+        // The project's own types the code uses, defined after the
+        // #includes (the platform's come from those).
+        if (const TypeLibrary *lib = PrototypeDB::forImage(image).library();
+            lib && lib->baseLibrary())
+          makeSelfContained(pc.text, pc.lineAddrs, *lib, /*userOnly=*/true);
         res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
       }
     res.llvmOpt = printLLVM(*optMod, base);

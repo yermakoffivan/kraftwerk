@@ -106,7 +106,7 @@ bool isStandardHeader(llvm::StringRef h) {
 } // namespace
 
 void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64_t> &lineAddrs,
-                                           const TypeLibrary &lib) {
+                                           const TypeLibrary &lib, bool userOnly) {
   // The lines; the library's #includes go.
   std::vector<std::string> lines;
   for (llvm::StringRef rest = text; !rest.empty();) {
@@ -120,7 +120,9 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
   size_t insertAt = std::string::npos;
   for (size_t k = 0; k < lines.size(); ++k) {
     llvm::StringRef l = llvm::StringRef(lines[k]).trim();
-    if (l.consume_front("#include <") && l.consume_back(">")) {
+    if (userOnly && l.starts_with("#include")) {
+      insertAt = kept.size() + 1; // after the #includes
+    } else if (l.consume_front("#include <") && l.consume_back(">")) {
       if (!isStandardHeader(l)) {
         if (insertAt == std::string::npos)
           insertAt = kept.size();
@@ -135,10 +137,13 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
     insertAt = 0;
 
   // What the code uses from the library.
+  // User only: the overlay's own entries (the platform's come from the
+  // #includes).
+  auto wanted = [&](TypeLibrary::Kind k, llvm::StringRef id) { return !userOnly || lib.own(k, id); };
   auto isType = [&](llvm::StringRef id) {
     const json::Value *d = lib.definition(id);
     const json::Object *o = d ? d->getAsObject() : nullptr;
-    return o && !o->get("builtin");
+    return o && !o->get("builtin") && wanted(TypeLibrary::Type, id);
   };
   std::vector<std::string> funcs, consts, roots;
   std::set<std::string> seenIds;
@@ -149,10 +154,13 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
     std::string s = id.str();
     if (standardNames().count(s) || !seenIds.insert(s).second)
       return;
-    if (lib.entry(TypeLibrary::Func, id))
-      funcs.push_back(s);
-    else if (lib.entry(TypeLibrary::Const, id))
-      consts.push_back(s);
+    if (lib.entry(TypeLibrary::Func, id)) {
+      if (wanted(TypeLibrary::Func, id))
+        funcs.push_back(s);
+    } else if (lib.entry(TypeLibrary::Const, id)) {
+      if (wanted(TypeLibrary::Const, id))
+        consts.push_back(s);
+    }
     else if (isType(id))
       roots.push_back(s);
   });
@@ -172,6 +180,20 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
   // read fields through it: LPFILETIME -> struct _FILETIME).
   std::vector<std::string> defs;
   std::set<std::string> done, forward, defined;
+  // What the text defines already (the project's user types).
+  std::set<std::string> present;
+  {
+    std::string c = stripComments(code);
+    static const std::regex tagDef(R"((struct|union|enum)\s+([A-Za-z_]\w*)\s*\{)");
+    for (auto it = std::sregex_iterator(c.begin(), c.end(), tagDef); it != std::sregex_iterator(); ++it)
+      defined.insert((*it)[1].str() + " " + (*it)[2].str());
+    static const std::regex typedefName(R"((^|\n)typedef\b[^;]*?\b([A-Za-z_]\w*)\s*(\[[^\]]*\]\s*)*;)");
+    for (auto it = std::sregex_iterator(c.begin(), c.end(), typedefName); it != std::sregex_iterator(); ++it)
+      done.insert((*it)[2].str());
+    static const std::regex define(R"((^|\n)#define\s+([A-Za-z_]\w*))");
+    for (auto it = std::sregex_iterator(c.begin(), c.end(), define); it != std::sregex_iterator(); ++it)
+      present.insert((*it)[2].str());
+  }
   std::set<std::string> direct(roots.begin(), roots.end());
   std::function<void(const std::string &)> emit = [&](const std::string &name) {
     if (!done.insert(name).second || defined.count(name))
@@ -216,7 +238,7 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
         emit(s);
       }
     });
-    defs.push_back(llvm::StringRef(body).rtrim().str());
+    defs.push_back(llvm::StringRef(body).trim().str());
   };
   // The functions' parameter and return types too.
   std::vector<std::string> decls;
@@ -279,12 +301,12 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
   }
   std::vector<std::pair<std::string, int64_t>> constValues;
   for (const std::string &c : consts)
-    if (const json::Object *e = lib.entry(TypeLibrary::Const, c))
+    if (const json::Object *e = present.count(c) ? nullptr : lib.entry(TypeLibrary::Const, c))
       if (auto v = e->getInteger("value"))
         constValues.push_back({c, *v});
   identifiers(code, [&](llvm::StringRef id) {
     auto it = setValues.find(id.str());
-    if (it != setValues.end() && !lib.entry(TypeLibrary::Const, id) &&
+    if (it != setValues.end() && !lib.entry(TypeLibrary::Const, id) && !userOnly &&
         std::find_if(constValues.begin(), constValues.end(),
                      [&](auto &cv) { return cv.first == it->first; }) == constValues.end())
       constValues.push_back(*it);
@@ -293,13 +315,20 @@ void kraftwerk::service::makeSelfContained(std::string &text, std::vector<uint64
   // The new lines: one-line definitions together, a blank line around
   // the longer ones.
   std::vector<std::string> out;
-  // NULL, wchar_t and size_t come from stddef.h (windows.h had it).
-  bool hasStddef = false;
-  for (const std::string &l : kept)
-    hasStddef |= llvm::StringRef(l).trim() == "#include <stddef.h>";
-  if (!hasStddef)
-    out.push_back("#include <stddef.h>");
-  out.push_back("// self-contained: what this code uses from the " + lib.name() + " type library");
+  if (userOnly) {
+    if (defs.empty() && constValues.empty() && decls.empty() && forward.empty())
+      return;
+    out.push_back("// the project's types");
+  } else {
+    // NULL, wchar_t and size_t come from stddef.h (windows.h had it).
+    bool hasStddef = false;
+    for (const std::string &l : kept)
+      hasStddef |= llvm::StringRef(l).trim() == "#include <stddef.h>";
+    if (!hasStddef)
+      out.push_back("#include <stddef.h>");
+    std::string libName = lib.baseLibrary() ? lib.baseLibrary()->name() : lib.name();
+    out.push_back("// self-contained: what this code uses from the " + libName + " type library");
+  }
   for (const std::string &f : forward)
     if (!defined.count(f))
       out.push_back(f + ";");

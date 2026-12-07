@@ -1,0 +1,72 @@
+# The project's user types (docs/types-design.md, Phase 7): C declarations
+# parsed into an overlay of the platform library (define_types), types
+# applied to a function, a global and a stack variable (apply_type), kept in
+# the project database and used by later lifts.
+# RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld %S/../Inputs/user-types.c -o %t.so
+# RUN: rm -f %t.so.kraftwerk.db
+
+# Layouts: pragma pack, bit-fields, an anonymous union, constants in array
+# sizes, function pointer typedefs, enums (user-types-layout.c checks the
+# same offsets with clang).
+# RUN: clang --target=x86_64-linux-gnu -fsyntax-only %S/../Inputs/user-types-layout.c
+# RUN: %python -c "import json, sys; print(json.dumps({'text': open(sys.argv[1]).read()}))" %S/../Inputs/user-types-layout.h > %t.layout.json
+# RUN: kraftwerk-server %t.so --tool=define_types --tool-args=@%t.layout.json | FileCheck %s --check-prefix=DECLARED
+# DECLARED: declared 10: struct packed_hdr #define NAME_LEN #define S_IDLE #define S_RUN #define S_DONE enum state handler_t struct node node_t pnode_t
+# DECLARED-NOT: error
+# RUN: kraftwerk-server %t.so --tool=lookup_type --tool-args='{"name":"struct node"}' | FileCheck %s --check-prefix=NODE
+# NODE: struct node { // 64 bytes
+# NODE: unsigned char kind; // +0x8
+# NODE: unsigned char live; // +0x8 bit 3
+# NODE: unsigned int count; // +0x8 bit 4
+# NODE: long long id; // +0x10
+# NODE: double weight; // +0x10
+# NODE: name; // +0x18
+# NODE: handler_t on_event; // +0x28
+# NODE: enum state st; // +0x30
+# NODE: unsigned int hdr.length; // +0x35
+# RUN: kraftwerk-server %t.so --tool=lookup_type --tool-args='{"name":"pnode_t"}' | FileCheck %s --check-prefix=PNODE
+# PNODE: struct node { // 64 bytes
+
+# A declaration with an error is skipped, the others are kept (and replace
+# the previous set).
+# RUN: kraftwerk-server %t.so --tool=define_types --tool-args='{"text":"struct config {\n  int version;\n  unsigned flags;\n  char name[16];\n  struct config *next;\n};\ntypedef struct config config_t;\nbogus x;\nint check(config_t *cfg, int index);\n"}' | FileCheck %s --check-prefix=ERR
+# ERR: declared 3: struct config config_t check
+# ERR: line 8: error: unknown type 'bogus'
+# RUN: kraftwerk-server %t.so --tool=lookup_type --tool-args='{"name":"struct node"}' | FileCheck %s --check-prefix=GONE
+# GONE-NOT: 64 bytes
+
+# Applied types; errors change nothing.
+# RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"check","decl":"int check(config_t *cfg, int index)"}' | FileCheck %s --check-prefix=APPLY
+# RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"global:g_cfg","decl":"struct config","var":"g_config"}' | FileCheck %s --check-prefix=APPLY
+# RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"local:use_local:-30","decl":"config_t","var":"cfg"}' | FileCheck %s --check-prefix=APPLY
+# APPLY: applied
+# RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"check","decl":"int check(nosuch_t *p)"}' | FileCheck %s --check-prefix=BAD
+# BAD: error: unknown type 'nosuch_t'
+# RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{}' | FileCheck %s --check-prefix=LIST
+# LIST: func:{{[0-9a-f]+}}  int check(config_t *cfg, int index)
+# LIST: global:{{[0-9a-f]+}}  struct config  g_config
+# LIST: local:{{[0-9a-f]+}}:-30  config_t  cfg
+
+# The pseudo C: the project's types defined after the #includes, the
+# parameter, global and stack object typed and their fields named (array
+# elements at variable indexes too).
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"check","view":"c"}' | FileCheck %s --check-prefix=CHECK-FN
+# CHECK-FN: #include <stdint.h>
+# CHECK-FN: // the project's types
+# CHECK-FN: typedef struct config config_t;
+# CHECK-FN: struct config { // 32 bytes
+# CHECK-FN: int check(config_t *cfg, int index);
+# CHECK-FN: int check(config_t *cfg, int index) {
+# CHECK-FN: cfg->version + {{.*}}cfg->name[{{.*}}index & 0xf{{.*}}] + (cfg->flags & 4)
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_global","view":"c"}' | FileCheck %s --check-prefix=GLOBAL
+# GLOBAL: return (uint64_t)(g_config.flags + {{.*}}g_config.name[rdi & 0xf]);
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=LOCAL
+# LOCAL: config_t cfg;  // at stack + 0x{{[0-9a-f]+}} (local_30)
+# LOCAL: init(&cfg,
+# LOCAL: return (uint64_t)(cfg.flags + {{.*}}cfg.name[rdi & 0xf]);
+
+# Removing a type: the lifter's view again.
+# RUN: kraftwerk-server %t.so --tool=apply_type --tool-args='{"target":"global:g_cfg","decl":""}' | FileCheck %s --check-prefix=REMOVE
+# REMOVE: removed
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_global","view":"c"}' | FileCheck %s --check-prefix=NOGLOBAL
+# NOGLOBAL-NOT: g_config

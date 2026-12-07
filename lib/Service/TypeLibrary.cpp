@@ -5,10 +5,12 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <zlib.h>
 
 #include <algorithm>
+#include <set>
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/bit.h"
 
@@ -58,6 +60,7 @@ int kindOf(llvm::StringRef k) {
       .Case("consts", TypeLibrary::Consts)
       .Case("const", TypeLibrary::Const)
       .Case("umbrella", TypeLibrary::Umbrella)
+      .Case("applied", TypeLibrary::Applied)
       .Default(-1);
 }
 
@@ -72,7 +75,29 @@ std::string hex(uint64_t v) { return llvm::utohexstr(v, /*LowerCase=*/true); }
 
 } // namespace
 
+namespace {
+std::mutex routesMu;
+std::map<const kraftwerk::BinaryImage *, std::string> routes;
+} // namespace
+
+void kraftwerk::service::setTypeLibraryFor(const BinaryImage *image, const std::string &name) {
+  std::lock_guard<std::mutex> g(routesMu);
+  if (name.empty())
+    routes.erase(image);
+  else
+    routes[image] = name;
+}
+
 std::string kraftwerk::service::typeLibraryName(const BinaryImage &img) {
+  {
+    std::lock_guard<std::mutex> g(routesMu);
+    if (auto it = routes.find(&img); it != routes.end())
+      return it->second;
+  }
+  return platformLibraryName(img);
+}
+
+std::string kraftwerk::service::platformLibraryName(const BinaryImage &img) {
   const char *plat = img.isPE() ? "windows" : img.isMachO() ? "macos" : "linux";
   const char *arch = img.arch() == BinaryImage::Arch::AArch64 ? "arm64"
                      : img.arch() == BinaryImage::Arch::X86_32 ? "x86"
@@ -86,10 +111,43 @@ std::string kraftwerk::service::typeLibraryName(const BinaryImage &img) {
 // Loading
 //===----------------------------------------------------------------------===//
 
+namespace {
+std::mutex libsMu;
+std::map<std::string, std::unique_ptr<TypeLibrary>, std::less<>> libs;
+} // namespace
+
+const TypeLibrary *TypeLibrary::add(std::unique_ptr<TypeLibrary> lib) {
+  std::lock_guard<std::mutex> g(libsMu);
+  const TypeLibrary *out = lib && lib->ok() ? lib.get() : nullptr;
+  std::string name = lib ? lib->name() : "";
+  libs[name] = std::move(lib);
+  return out;
+}
+
+std::unique_ptr<TypeLibrary> TypeLibrary::overlay(std::string entries, const TypeLibrary &base,
+                                                  std::string name) {
+  json::Object h{{"format", 2}, {"platform", base.platform()}, {"arch", base.arch()},
+                 {"pointer", int64_t(base.pointerSize())}};
+  json::Array src;
+  for (const std::string &x : base.sources())
+    src.push_back(x);
+  src.push_back("user");
+  h["sources"] = std::move(src);
+  std::string head;
+  llvm::raw_string_ostream os(head);
+  os << json::Value(std::move(h));
+  os.flush();
+  // {"kind":"header",...} (the loader wants "kind" first).
+  head = "{\"kind\":\"header\"," + head.substr(1) + "\n";
+  std::unique_ptr<TypeLibrary> lib(new TypeLibrary());
+  lib->libName = std::move(name);
+  lib->base = &base;
+  lib->load(head + entries);
+  return lib;
+}
+
 const TypeLibrary *TypeLibrary::get(llvm::StringRef name) {
-  static std::mutex m;
-  static std::map<std::string, std::unique_ptr<TypeLibrary>, std::less<>> libs;
-  std::lock_guard<std::mutex> g(m);
+  std::lock_guard<std::mutex> g(libsMu);
   if (auto it = libs.find(name); it != libs.end())
     return it->second && it->second->ok() ? it->second.get() : nullptr;
   std::unique_ptr<TypeLibrary> lib;
@@ -177,7 +235,7 @@ void TypeLibrary::load(std::string text) {
 const json::Object *TypeLibrary::entry(Kind k, llvm::StringRef name) const {
   auto it = index[k].find(name);
   if (it == index[k].end())
-    return nullptr;
+    return base ? base->entry(k, name) : nullptr;
   std::lock_guard<std::mutex> g(mu);
   auto &slot = parsed[it->second.data()];
   if (!slot) {
@@ -195,6 +253,19 @@ const json::Object *TypeLibrary::entry(Kind k, llvm::StringRef name) const {
 std::vector<std::string> TypeLibrary::names(Kind k, llvm::StringRef filter,
                                             unsigned limit,
                                             bool substring) const {
+  if (base) {
+    // Own entries merged with the base's, sorted.
+    std::vector<std::string> out = base->names(k, filter, limit, substring);
+    std::set<std::string> all(out.begin(), out.end());
+    for (const auto &[name, line] : index[k])
+      if (substring ? llvm::StringRef(name).lower().find(filter.lower()) != std::string::npos
+                    : name.starts_with(filter))
+        all.insert(name.str());
+    out.assign(all.begin(), all.end());
+    if (out.size() > limit)
+      out.resize(limit);
+    return out;
+  }
   std::vector<std::string> out;
   if (!substring) {
     for (auto it = index[k].lower_bound(filter);
@@ -499,7 +570,7 @@ std::string TypeLibrary::includeFor(llvm::StringRef header) const {
         if (h.getAsString() == header)
           return name.str();
   }
-  return header.str();
+  return base ? base->includeFor(header) : header.str();
 }
 
 std::string TypeLibrary::constantName(llvm::StringRef set, int64_t value) const {

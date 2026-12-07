@@ -117,6 +117,21 @@ public:
   std::vector<std::string> search(llvm::StringRef prefix,
                                   unsigned limit = 50) const;
 
+  /// Types the user applied (a project's overlay, TypeLibrary::Applied):
+  /// the prototype of the function at `addr`; globals; a function's stack
+  /// variables (offset from the stack pointer on entry).
+  std::optional<Prototype> functionAt(uint64_t addr) const;
+  struct AppliedVar {
+    uint64_t addr = 0;  // global
+    int64_t offset = 0; // local
+    std::string type;   // spelling ("struct config", "DWORD [4]")
+    unsigned size = 0;
+    const RecordType *rec = nullptr; // the record, if it is one
+    std::string var;    // the variable's name (may be empty)
+  };
+  std::vector<AppliedVar> appliedGlobals() const;
+  std::vector<AppliedVar> appliedLocals(uint64_t func) const;
+
   bool loaded() const { return lib != nullptr; }
   /// The type library behind it (null if none loads).
   const TypeLibrary *library() const { return lib; }

@@ -695,3 +695,11 @@ input[type='checkbox'] { accent-color: var(--accent); }
 
 .brand-version { margin-left: 6px; font-size: 0.75em; font-weight: normal; color: var(--fg-dim); }
 .file-field { cursor: pointer; }
+
+/* User types (TypeDialogs.tsx) */
+textarea.user-types { width: min(760px, 80vw); min-height: 280px; resize: vertical; font-size: 12px;
+  background: var(--bg-input, var(--bg)); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 6px; }
+.applied-types { max-height: 160px; overflow: auto; font-size: 12px; }
+.applied-row { display: flex; gap: 10px; align-items: center; padding: 1px 0; }
+.applied-row a { cursor: pointer; color: var(--accent); min-width: 190px; }
+.applied-row span { flex: 1; }

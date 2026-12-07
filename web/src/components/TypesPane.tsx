@@ -102,6 +102,7 @@ function Detail({ entry, open }: { entry: TypeEntry; open: (r: Ref) => void }) {
 export function TypesPane() {
   const session = useStore((s) => s.session);
   const focus = useStore((s) => s.typeFocus);
+  const typesVersion = useStore((s) => s.typesVersion);
   const [filter, setFilter] = useState('');
   const [kind, setKind] = useState<'' | TypeKind>('');
   const [library, setLibrary] = useState('');
@@ -113,6 +114,8 @@ export function TypesPane() {
 
   // A new binary: its own library again.
   useEffect(() => { setLibrary(''); setEntry(null); setHistory([]); }, [session]);
+  // New user types: the overlay has a new name.
+  useEffect(() => { setLibrary((l) => (l.includes('+user.') ? '' : l)); }, [typesVersion]);
 
   useEffect(() => {
     const n = ++seq.current;
@@ -122,7 +125,7 @@ export function TypesPane() {
         .catch((e: any) => { if (n === seq.current) setError(String(e.message ?? e)); });
     }, filter ? 150 : 0);
     return () => clearTimeout(t);
-  }, [filter, kind, library, session]);
+  }, [filter, kind, library, session, typesVersion]);
 
   const open = (r: Ref, push = true) => {
     api.typeEntry(r.kind, r.name, library)
@@ -162,8 +165,13 @@ export function TypesPane() {
         </select>
         <select value={library || search?.library || ''} onChange={(e) => setLibrary(e.target.value)}
                 title={search?.sources?.join(', ') ?? 'type library'}>
+          {/* The project's overlay (platform + user types) under its own name. */}
+          {search && !search.available.includes(search.library) &&
+            <option value={search.library}>{search.library.replace(/\+user\.\d+$/, '')} + project types</option>}
           {(search?.available ?? []).map((l) => <option key={l} value={l}>{l}</option>)}
         </select>
+        <button className="btn" onClick={() => setState({ dialog: { kind: 'userTypes' } })}
+                title="The project's own C declarations (and the applied types)">User types…</button>
       </div>
       {error && <div className="error-box">{error}{/404|not found/i.test(error) && !search ? '\nRestart kraftwerk-server: it is older than this page.' : ''}</div>}
       <div className="types-split">
@@ -177,6 +185,7 @@ export function TypesPane() {
                 <span className={'types-mark types-' + it.kind}>{KIND_MARK[it.kind]}</span>
                 <span className={'types-name types-' + it.kind}>{it.name}</span>
                 {it.imported && <span className="types-imported" title="imported by this binary">imported</span>}
+                {it.user && <span className="types-imported" title="declared in the project's user types">user</span>}
               </div>
             );
           }} />

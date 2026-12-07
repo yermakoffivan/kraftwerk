@@ -6,6 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/Prototypes.h"
+#include "llvm/ADT/StringExtras.h"
 #include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Target/BPF/BTF.h"
 #include "kraftwerk/Target/BPF/Helpers.h"
@@ -225,6 +226,69 @@ std::optional<Prototype> PrototypeDB::libraryFunction(llvm::StringRef name) cons
   }
   functionCache.emplace(name.str(), out);
   return out;
+}
+
+std::optional<Prototype> PrototypeDB::functionAt(uint64_t addr) const {
+  if (!lib || !lib->baseLibrary())
+    return std::nullopt;
+  const json::Object *a = lib->entry(TypeLibrary::Applied, "func:" + llvm::utohexstr(addr, true));
+  const json::Object *f = a ? a->getObject("func") : nullptr;
+  if (!f)
+    return std::nullopt;
+  Prototype p;
+  p.name = f->getString("name").value_or("").str();
+  const json::Value *ret = f->get("ret");
+  p.ret = ret ? ctypeOf(*lib, *ret, true) : CType{"void", CType::Void, 0, false};
+  p.variadic = f->getBoolean("variadic").value_or(false);
+  p.source = "user";
+  if (const json::Array *ps = f->getArray("params"))
+    for (const json::Value &pv : *ps)
+      if (const json::Object *po = pv.getAsObject())
+        if (const json::Value *t = po->get("type"))
+          p.params.push_back({po->getString("name").value_or("").str(), ctypeOf(*lib, *t, true)});
+  return p;
+}
+
+static std::vector<PrototypeDB::AppliedVar> appliedVars(const PrototypeDB &db,
+                                                        const TypeLibrary *lib,
+                                                        const std::string &prefix) {
+  std::vector<PrototypeDB::AppliedVar> out;
+  if (!lib || !lib->baseLibrary())
+    return out;
+  for (const std::string &name : lib->names(TypeLibrary::Applied, prefix, ~0u)) {
+    const json::Object *a = lib->entry(TypeLibrary::Applied, name);
+    const json::Value *t = a ? a->get("type") : nullptr;
+    if (!t)
+      continue;
+    PrototypeDB::AppliedVar v;
+    llvm::StringRef rest = llvm::StringRef(name).drop_front(prefix.size());
+    if (llvm::StringRef(prefix).starts_with("global:")) {
+      if (rest.getAsInteger(16, v.addr))
+        continue;
+    } else {
+      bool neg = rest.consume_front("-");
+      uint64_t off = 0;
+      if (rest.getAsInteger(16, off))
+        continue;
+      v.offset = neg ? -int64_t(off) : int64_t(off);
+    }
+    v.type = lib->spell(*t);
+    v.size = unsigned(lib->layout(*t).size);
+    v.var = a->getString("var").value_or("").str();
+    // A record by name, or through typedefs.
+    if (auto s = t->getAsString())
+      v.rec = db.recordForType(*s);
+    out.push_back(std::move(v));
+  }
+  return out;
+}
+
+std::vector<PrototypeDB::AppliedVar> PrototypeDB::appliedGlobals() const {
+  return appliedVars(*this, lib, "global:");
+}
+
+std::vector<PrototypeDB::AppliedVar> PrototypeDB::appliedLocals(uint64_t func) const {
+  return appliedVars(*this, lib, "local:" + llvm::utohexstr(func, true) + ":");
 }
 
 /// The ARM EABI run-time helpers (division, 64-bit arithmetic, soft-float,
