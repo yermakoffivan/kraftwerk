@@ -50,6 +50,7 @@
 #endif
 #include "llvm/Demangle/Demangle.h"
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Service/TypeLibrary.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -3140,6 +3141,254 @@ void addRoutes(httplib::Server &svr) {
       arr.push_back(std::move(o));
     }
     sendJson(res, json::Object{{"imports", std::move(arr)}});
+  });
+
+  // Platform type libraries (data/types): search and entries. Without a
+  // library parameter, the open binary's (linux-x64 without one).
+  // GET /api/types?filter=&kind=func|type|consts&library=
+  svr.Get("/api/types", [](const httplib::Request &req, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    std::string libName = req.get_param_value("library");
+    if (libName.empty())
+      libName = s ? s->typeLibraryName() : "linux-x64";
+    json::Array avail;
+    for (const std::string &n : TypeLibrary::available())
+      avail.push_back(n);
+    json::Object out{{"library", libName}, {"available", std::move(avail)}};
+    const TypeLibrary *lib = TypeLibrary::get(libName);
+    if (!lib) {
+      out["items"] = json::Array{};
+      out["error"] = "no type library " + libName;
+      sendJson(res, std::move(out));
+      return;
+    }
+    std::string kind = req.get_param_value("kind");
+    std::string filter = llvm::StringRef(req.get_param_value("filter")).trim().str();
+    std::string lower = llvm::StringRef(filter).lower();
+    const unsigned kLimit = 3000;
+    struct Item {
+      std::string name;
+      const char *kind;
+      bool imported = false;
+    };
+    std::vector<Item> items;
+    bool more = false;
+    // Without a filter: the binary's imports the library knows come first.
+    std::set<std::string> importedNames;
+    if (filter.empty() && s && s->image() && (kind.empty() || kind == "func") &&
+        libName == s->typeLibraryName())
+      for (auto &[slot, full] : s->image()->importSlots()) {
+        llvm::StringRef n = llvm::StringRef(full).contains('!') ? llvm::StringRef(full).rsplit('!').second
+                                                                : llvm::StringRef(full);
+        n.consume_front("__imp_");
+        if (lib->entry(TypeLibrary::Func, n) && importedNames.insert(n.str()).second)
+          items.push_back({n.str(), "func", true});
+      }
+    std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.name < b.name; });
+    for (auto [k, kn] : {std::pair{TypeLibrary::Func, "func"}, std::pair{TypeLibrary::Type, "type"},
+                         std::pair{TypeLibrary::Consts, "consts"}}) {
+      if (!kind.empty() && kind != kn)
+        continue;
+      auto names = lib->names(k, filter, kLimit + 1, /*substring=*/true);
+      more |= names.size() > kLimit;
+      for (std::string &n : names)
+        if (items.size() < kLimit * 3 && !(k == TypeLibrary::Func && importedNames.count(n)))
+          items.push_back({std::move(n), kn});
+    }
+    // Names that start with the filter first, then shorter ones.
+    std::stable_sort(items.begin(), items.end(), [&](const Item &a, const Item &b) {
+      if (a.imported != b.imported)
+        return a.imported;
+      bool pa = llvm::StringRef(a.name).starts_with_insensitive(lower);
+      bool pb = llvm::StringRef(b.name).starts_with_insensitive(lower);
+      if (pa != pb)
+        return pa;
+      if (!lower.empty() && a.name.size() != b.name.size())
+        return a.name.size() < b.name.size();
+      return false;
+    });
+    json::Array arr;
+    for (Item &it : items)
+      if (it.imported)
+        arr.push_back(json::Object{{"name", std::move(it.name)}, {"kind", it.kind}, {"imported", true}});
+      else
+        arr.push_back(json::Object{{"name", std::move(it.name)}, {"kind", it.kind}});
+    json::Array sources;
+    for (const std::string &src : lib->sources())
+      sources.push_back(src);
+    out["items"] = std::move(arr);
+    out["more"] = more;
+    out["sources"] = std::move(sources);
+    out["counts"] = json::Object{{"func", int64_t(lib->count(TypeLibrary::Func))},
+                                 {"type", int64_t(lib->count(TypeLibrary::Type))},
+                                 {"consts", int64_t(lib->count(TypeLibrary::Consts))}};
+    sendJson(res, std::move(out));
+  });
+
+  // One entry: its C text, header, notes, the library types its text
+  // names (links) and where the open binary uses it (imports).
+  // GET /api/types/entry?kind=func|type|consts&name=&library=
+  svr.Get("/api/types/entry", [](const httplib::Request &req, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    std::string libName = req.get_param_value("library");
+    if (libName.empty())
+      libName = s ? s->typeLibraryName() : "linux-x64";
+    const TypeLibrary *lib = TypeLibrary::get(libName);
+    if (!lib) {
+      sendError(res, "no type library " + libName, 404);
+      return;
+    }
+    std::string kind = req.get_param_value("kind"), name = req.get_param_value("name");
+    TypeLibrary::Kind k = kind == "type"     ? TypeLibrary::Type
+                          : kind == "consts" ? TypeLibrary::Consts
+                                             : TypeLibrary::Func;
+    const json::Object *e = lib->entry(k, name);
+    if (!e) {
+      sendError(res, "no " + kind + " " + name + " in " + libName, 404);
+      return;
+    }
+    json::Object out{{"name", name}, {"kind", kind.empty() ? "func" : kind}, {"library", libName}};
+    std::string text;
+    if (auto h = e->getString("header")) {
+      out["header"] = h->str();
+      out["include"] = lib->includeFor(*h);
+    }
+    // Uses of a function's or set's binding by the binary's imports.
+    std::vector<std::pair<std::string, uint64_t>> imports;
+    if (s && s->image())
+      for (auto &[slot, full] : s->image()->importSlots())
+        imports.push_back({full, slot});
+    auto plainName = [](llvm::StringRef full) {
+      llvm::StringRef n = full.contains('!') ? full.rsplit('!').second : full;
+      n.consume_front("__imp_");
+      return n.split('@').first;
+    };
+    json::Array used;
+    auto useImport = [&](const std::string &full, uint64_t slot, llvm::StringRef why) {
+      json::Object u{{"name", full}, {"slot", hex(slot)}, {"refs", int64_t(s->xrefsTo(slot).size())}};
+      if (!why.empty())
+        u["why"] = why.str();
+      used.push_back(std::move(u));
+    };
+    if (k == TypeLibrary::Func) {
+      text = lib->declarationText(name) + ";";
+      for (const char *flag : {"noreturn", "lasterror", "variadic"})
+        if (e->getBoolean(flag).value_or(false))
+          out[flag] = true;
+      for (const char *key : {"lib", "ret_consts", "cc"})
+        if (auto v = e->getString(key))
+          out[key] = v->str();
+      json::Array params;
+      if (const json::Array *ps = e->getArray("params"))
+        for (const json::Value &pv : *ps)
+          if (const json::Object *p = pv.getAsObject()) {
+            json::Object po{{"name", p->getString("name").value_or("").str()}};
+            if (const json::Value *t = p->get("type"))
+              po["type"] = lib->spell(*t);
+            for (const char *key : {"dir", "consts"})
+              if (auto v = p->getString(key))
+                po[key] = v->str();
+            if (p->getBoolean("opt").value_or(false))
+              po["opt"] = true;
+            params.push_back(std::move(po));
+          }
+      out["params"] = std::move(params);
+      for (auto &[full, slot] : imports)
+        if (plainName(full) == name || plainName(full).drop_front(plainName(full).starts_with("_")) == name)
+          useImport(full, slot, "");
+    } else if (k == TypeLibrary::Type) {
+      text = lib->definitionText(name);
+      // Imports with a parameter or return of the type, also through
+      // pointers and typedefs (LPSTARTUPINFOW uses STARTUPINFOW).
+      // Types that are a built-in underneath (HANDLE is void *) match by
+      // their written name: canonically every void * would match.
+      const json::Value *resolved = lib->resolve(json::Value(name));
+      const json::Object *ro = resolved ? resolved->getAsObject() : nullptr;
+      bool byName = !ro || ro->get("builtin") || ro->get("ptr");
+      auto core = [&](const json::Value &t) {
+        std::string c = byName ? lib->spell(t) : lib->canonicalSpelling(t);
+        llvm::StringRef r = c;
+        std::string out;
+        for (llvm::StringRef w : llvm::split(r, ' '))
+          if (!w.empty() && w != "const" && w != "*" && w != "volatile")
+            out += (out.empty() ? "" : " ") + w.trim("*").str();
+        return out;
+      };
+      std::string target = core(json::Value(name));
+      for (auto &[full, slot] : imports) {
+        const json::Object *f = lib->entry(TypeLibrary::Func, plainName(full));
+        if (!f)
+          continue;
+        std::string why;
+        if (const json::Value *r = f->get("ret"); r && core(*r) == target)
+          why = "returns it";
+        if (const json::Array *ps = f->getArray("params"))
+          for (const json::Value &pv : *ps)
+            if (const json::Object *p = pv.getAsObject())
+              if (const json::Value *t = p->get("type"); t && core(*t) == target)
+                why += (why.empty() ? "" : ", ") + p->getString("name").value_or("").str();
+        if (!why.empty())
+          useImport(full, slot, why);
+      }
+    } else {
+      out["flags"] = e->getBoolean("flags").value_or(false);
+      if (auto t = e->get("type"))
+        out["type"] = lib->spell(*t);
+      json::Array values;
+      text = "// " + name + (e->getBoolean("flags").value_or(false) ? " (flags)" : "") + "\n";
+      if (const json::Array *vs = e->getArray("values"))
+        for (const json::Value &vv : *vs)
+          if (const json::Array *v = vv.getAsArray(); v && v->size() == 2) {
+            std::string vn = (*v)[0].getAsString().value_or("").str();
+            int64_t val = (*v)[1].getAsInteger().value_or(0);
+            values.push_back(json::Object{{"name", vn}, {"value", val}});
+            text += "#define " + vn + " 0x" + llvm::utohexstr(uint64_t(val), true) + "\n";
+          }
+      out["values"] = std::move(values);
+      for (auto &[full, slot] : imports)
+        if (const json::Object *f = lib->entry(TypeLibrary::Func, plainName(full))) {
+          std::string why;
+          if (f->getString("ret_consts") == llvm::StringRef(name))
+            why = "returns it";
+          if (const json::Array *ps = f->getArray("params"))
+            for (const json::Value &pv : *ps)
+              if (const json::Object *p = pv.getAsObject(); p && p->getString("consts") == llvm::StringRef(name))
+                why += (why.empty() ? "" : ", ") + p->getString("name").value_or("").str();
+          if (!why.empty())
+            useImport(full, slot, why);
+        }
+    }
+    // The header line is in "header" already.
+    if (llvm::StringRef(text).starts_with("// <"))
+      text = llvm::StringRef(text).split('\n').second.str();
+    out["text"] = text;
+    // Library entries the text names: identifiers that are types or
+    // constant sets (and struct/union/enum tags).
+    json::Array links;
+    std::set<std::string> seen;
+    llvm::StringRef rest = text;
+    std::string prevWord;
+    while (!rest.empty()) {
+      size_t b = rest.find_if([](char c) { return llvm::isAlpha(c) || c == '_'; });
+      if (b == llvm::StringRef::npos)
+        break;
+      rest = rest.drop_front(b);
+      size_t n = rest.find_if_not([](char c) { return llvm::isAlnum(c) || c == '_'; });
+      std::string w = rest.take_front(n).str();
+      rest = rest.drop_front(std::min(n, rest.size()));
+      bool tag = prevWord == "struct" || prevWord == "union" || prevWord == "enum";
+      std::string full = tag ? prevWord + " " + w : w;
+      prevWord = w;
+      if (full == name || !seen.insert(full).second)
+        continue;
+      if (lib->entry(TypeLibrary::Type, full))
+        links.push_back(json::Object{{"text", w}, {"name", full}, {"kind", "type"}});
+      else if (lib->entry(TypeLibrary::Consts, w))
+        links.push_back(json::Object{{"text", w}, {"name", w}, {"kind", "consts"}});
+    }
+    out["links"] = std::move(links);
+    out["used"] = std::move(used);
+    sendJson(res, std::move(out));
   });
 
   // Exports with a prototype from the mangling, the platform headers, or

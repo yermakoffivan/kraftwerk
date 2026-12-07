@@ -56,6 +56,19 @@ export interface LiftResult {
   demangled?: Record<string, string>;
 }
 export interface ImportInfo { slot: Hex; dll: string; name: string; refs: number; demangled?: string; prototype?: string; source?: string }
+export type TypeKind = 'func' | 'type' | 'consts';
+export interface TypeSearch {
+  library: string; available: string[]; sources?: string[]; error?: string; more?: boolean;
+  counts?: Record<TypeKind, number>; items: { name: string; kind: TypeKind; imported?: boolean }[];
+}
+export interface TypeParam { name: string; type?: string; dir?: 'in' | 'out' | 'inout'; opt?: boolean; consts?: string }
+export interface TypeEntry {
+  name: string; kind: TypeKind; library: string; text: string; header?: string; include?: string;
+  lib?: string; noreturn?: boolean; lasterror?: boolean; variadic?: boolean; ret_consts?: string; cc?: string;
+  params?: TypeParam[]; flags?: boolean; type?: string; values?: { name: string; value: number }[];
+  links: { text: string; name: string; kind: TypeKind }[];
+  used: { name: string; slot: Hex; refs: number; why?: string }[];
+}
 export interface ExportInfo { name: string; addr: Hex; ordinal: number; forwarder?: string; demangled?: string; prototype?: string; source?: string }
 
 /** Decisions of a resolved lift: decided branches and indirect targets. */
@@ -195,6 +208,10 @@ export const api = {
    *  start, the end of the previous segment). */
   disasmBefore: (addr: bigint, count: number) =>
     req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}&before=1`).then(noteInsns),
+  types: (filter: string, kind = '', library = '') =>
+    req<TypeSearch>('GET', `/api/types?filter=${encodeURIComponent(filter)}&kind=${kind}&library=${encodeURIComponent(library)}`),
+  typeEntry: (kind: TypeKind, name: string, library = '') =>
+    req<TypeEntry>('GET', `/api/types/entry?kind=${kind}&name=${encodeURIComponent(name)}&library=${encodeURIComponent(library)}`),
   imports: () => req<{ imports: ImportInfo[] }>('GET', '/api/imports').then((r) => {
     r.imports.forEach((x) => noteDemangled(x.name, x.demangled));
     return r.imports;

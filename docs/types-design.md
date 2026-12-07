@@ -163,6 +163,12 @@ Windows prototypes now carry parameter names, which name lifted arguments
 
 ## Phase 4: Types window (Studio)
 
+Done (2026-12-07): `web/src/components/TypesPane.tsx`, a tab beside the
+disassembly; `GET /api/types`, `GET /api/types/entry` (name as a query
+parameter: names contain spaces). Layers (project types, DWARF) are not
+there yet: it shows the platform library. "Used here" covers imports, not
+yet the binary's own functions (needs phase 5's per-call typing).
+
 - New pane: search over functions, types, constant sets of the active
   layers; a detail view with the C definition (field offsets as comments),
   the declaring header and library.

@@ -15,6 +15,7 @@ import { Dialogs } from './components/Dialogs';
 import { PatchPane } from './components/PatchPane';
 import { GraphPane } from './components/GraphPane';
 import { ImportsPane, ExportsPane } from './components/ImportsPane';
+import { TypesPane } from './components/TypesPane';
 import { DexDock } from './components/DexPanes';
 import { JsDock, useJsStatus } from './components/JsPanes';
 import { WasmDock, useWasmStatus } from './components/WasmPanes';
@@ -34,6 +35,7 @@ const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   graph: () => <GraphPane />,
   imports: () => <ImportsPane />,
   exports: () => <ExportsPane />,
+  types: () => <TypesPane />,
   jobs: () => <JobsPane />,
   cve: () => <CvePane />,
 };
@@ -47,6 +49,7 @@ export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'strings', title: 'Strings', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'imports', title: 'Imports', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'exports', title: 'Exports', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
+  { id: 'types', title: 'Types', place: () => ({ referencePanel: 'disasm', direction: 'within' }) },
   { id: 'output', title: 'Lifted', place: () => ({ referencePanel: 'disasm', direction: 'right' }) },
   { id: 'hex', title: 'Hex View', place: () => ({ referencePanel: 'disasm', direction: 'below' }) },
   { id: 'xrefs', title: 'Xrefs', place: () => ({ referencePanel: 'hex', direction: 'within' }) },
@@ -81,6 +84,7 @@ function defaultLayout(a: DockviewApi) {
   a.clear();
   a.addPanel({ id: 'disasm', component: 'disasm', title: 'Disassembly View' });
   a.addPanel({ id: 'graph', component: 'graph', title: 'Graph', position: { referencePanel: 'disasm', direction: 'within' } });
+  a.addPanel({ id: 'types', component: 'types', title: 'Types', position: { referencePanel: 'disasm', direction: 'within' } });
   a.addPanel({ id: 'functions', component: 'functions', title: 'Functions', position: { referencePanel: 'disasm', direction: 'left' }, initialWidth: 280 });
   a.addPanel({ id: 'strings', component: 'strings', title: 'Strings', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'imports', component: 'imports', title: 'Imports', position: { referencePanel: 'functions', direction: 'within' } });
@@ -105,7 +109,8 @@ function defaultLayout(a: DockviewApi) {
  *  llvmOpt|asm picks the output tab, graph=1 shows the graph, show=ID,ID
  *  brings panes to the front (patch, jobs, xrefs, ...); abi=, resolve=,
  *  mba= set the lift options first; demangle=1|0 shows C++ names demangled
- *  (or not). theme=ID is applied at startup. */
+ *  (or not). type=KIND:NAME opens a Types entry. theme=ID is applied at
+ *  startup. */
 function openDeepLink() {
   const q = new URLSearchParams(location.search);
   const opts: Record<string, unknown> = {};
@@ -121,6 +126,15 @@ function openDeepLink() {
   if (q.get('graph') === '1') showPane('graph');
   for (const id of (q.get('show') ?? '').split(',').filter(Boolean))
     if (PANES.some((p) => p.id === id)) showPane(id);
+  // type=KIND:NAME opens an entry in the Types pane (func:CreateFileW).
+  const ty = q.get('type');
+  if (ty) {
+    const [k, ...rest] = ty.split(':');
+    if ((k === 'func' || k === 'type' || k === 'consts') && rest.length) {
+      showPane('types');
+      setState({ typeFocus: { kind: k, name: rest.join(':') } });
+    }
+  }
   const fn = q.get('fn');
   if (fn) openFunction(big(fn));
   // ?cve=ID (or ?cve_advisory=FILE.json&cve_patch=FILE.patch): run a CVE
