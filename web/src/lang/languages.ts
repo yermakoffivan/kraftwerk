@@ -186,20 +186,33 @@ const cParser: StreamParser<unknown> = {
     if (stream.match(/^\/\*.*?\*\//)) return 'comment';
     if (stream.match(/^#\w+.*/)) return 'meta';
     if (stream.sol() && stream.match(/^\w+:(?!:)/)) return 'labelName';
-    if (stream.match(/^"(?:[^"\\]|\\.)*"/)) return 'string';
+    if (stream.match(/^(?:L|u8?|U)?"(?:[^"\\]|\\.)*"/)) return 'string';
     if (stream.match(cTypes)) return 'typeName';
+    // A tagged type ("struct stat").
+    if (stream.match(/^(?:struct|union|enum)\s+[A-Za-z_]\w*/)) return 'typeName';
     if (stream.match(/^-?0x[0-9a-fA-F]+\b|^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\b/)) return 'number';
     if (stream.match(/^->|^[=,;()[\]{}<>*&|^!~+\-/%?:.]/)) return 'punctuation';
     const m = stream.match(/^[A-Za-z_$?@][\w$?@]*(?:::[A-Za-z_~$][\w$]*)*/) as RegExpMatchArray | null;
     if (m) {
       if (cKeywords.has(m[0])) return 'keyword';
-      if (stream.match(/^\s*\(/, false)) return 'className'; // a call
+      if (stream.match(/^\s*\(/, false)) return 'callee'; // a call
+      // A typedef name in a declaration: followed by a name ("HANDLE h",
+      // "DWORD a, b") or a pointer declarator ("void *p"; the printer
+      // spaces a multiplication: "a * b").
+      if (stream.match(/^\s+(?:const\s+)?\**[A-Za-z_]\w*\s*(?:[=;,)\[]|$)/, false)) return 'typeName';
+      // A named constant (GENERIC_READ, NULL, TRUE): all capitals, not a
+      // field ("p->X", "s.Y") or an object with fields ("_STARTUPINFOW.cb").
+      const before = stream.string.slice(Math.max(0, stream.start - 2), stream.start);
+      if (/^[A-Z][A-Z0-9_]+$/.test(m[0]) && !/(?:\.|->)$/.test(before) && !stream.match(/^\s*(?:\.|->)/, false))
+        return 'constant';
       return 'variableName';
     }
     stream.next();
     return null;
   },
   languageData: { commentTokens: { line: '//' } },
+  // Called functions: their own tag, styled apart from @symbols elsewhere.
+  tokenTable: { callee: t.function(t.variableName), constant: t.constant(t.variableName) },
 };
 
 const watKeywords = new Set([
@@ -246,6 +259,8 @@ export const highlightStyle = HighlightStyle.define([
   { tag: t.typeName, color: 'var(--type)' },
   { tag: t.variableName, color: 'var(--value)' },
   { tag: t.className, color: 'var(--func)' },
+  { tag: t.function(t.variableName), color: 'var(--call)', fontWeight: '600' },
+  { tag: t.constant(t.variableName), color: 'var(--num)' },
   { tag: t.labelName, color: 'var(--label)' },
   { tag: t.meta, color: 'var(--fg-dim)' },
   { tag: t.punctuation, color: 'var(--punct)' },
