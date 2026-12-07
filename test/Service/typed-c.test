@@ -7,7 +7,8 @@
 # they are passed as) and the parameter's name; pointer variables compare
 # with NULL / INVALID_HANDLE_VALUE and return through a cast. A value from
 # two calls (a phi) is one variable; the calls stay apart (no sinking into
-# one call through a phi of the targets) and no copies are printed.
+# one call through a phi of the targets) and no copies are printed. Values
+# loaded from struct fields take the field's type and name.
 # RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/typed-c.c -o %t.elf
 # RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:CreateMutexW,GetLastError,VirtualAlloc,MessageBoxW,CreateFileW,CloseHandle
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"already_running","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ERR
@@ -35,6 +36,11 @@
 # PHI-NEXT: hObject = CreateFileW(rcx, GENERIC_READ,
 # PHI-NEXT: }
 # PHI-NEXT: ret = CloseHandle(hObject);
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"SystemTimeToFileTime","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=FIELD
+# FIELD: BOOL SystemTimeToFileTime(const SYSTEMTIME *lpSystemTime, LPFILETIME lpFileTime) {
+# FIELD-NEXT: WORD wMonth = lpSystemTime->wMonth;
+# FIELD-NEXT: WORD wDay = lpSystemTime->wDay;
+# FIELD-NEXT: lpFileTime->dwLowDateTime = (uint32_t)wMonth * 31 + (uint32_t)wDay;
 
 # RUN: clang --target=x86_64-linux-gnu -O2 -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/argnotes.c -o %t.so
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"map_it","view":"c"}' | FileCheck %s --check-prefix=MMAP

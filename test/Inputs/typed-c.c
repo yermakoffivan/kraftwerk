@@ -55,3 +55,12 @@ MS int either(const unsigned short *a, int which) {
   }
   return ((close_fn)__kraftwerk_iat[5])(h);
 }
+
+// Named after an API with a struct pointer parameter: fields read twice are
+// variables of the field's type, named after the field.
+MS int SystemTimeToFileTime(const unsigned short *st, unsigned *ft) {
+  unsigned short month = st[1], day = st[3];
+  ft[0] = month * 31u + day;
+  ft[1] = (month > 6) ^ (day > 15);
+  return month != day;
+}

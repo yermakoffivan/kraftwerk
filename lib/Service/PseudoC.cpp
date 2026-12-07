@@ -882,27 +882,61 @@ class Printer {
     const llvm::MDNode *md = i ? i->getMetadata("kraftwerk.field") : nullptr;
     if (!lib || !k || !md || md->getNumOperands() != 2 || k->getBitWidth() > 64)
       return std::nullopt;
-    auto *rec = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
     auto *field = llvm::dyn_cast<llvm::MDString>(md->getOperand(1));
-    if (!rec || !field)
-      return std::nullopt;
+    const llvm::json::Object *body = RecordBody(md);
+    const llvm::json::Object *consts = body ? body->getObject("consts") : nullptr;
+    if (auto set = consts && field ? consts->getString(field->getString()) : std::nullopt) {
+      std::string n = lib->constantName(*set, k->getSExtValue());
+      if (!n.empty())
+        return n;
+    }
+    return std::nullopt;
+  }
+  // Kraftwerk: the body ({"size","fields",...}) of the record a
+  // kraftwerk.field node names (tried as a typedef, struct and union tag).
+  const llvm::json::Object *RecordBody(const llvm::MDNode *md) const {
+    const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+    auto *rec = md && md->getNumOperands() == 2 ? llvm::dyn_cast<llvm::MDString>(md->getOperand(0)) : nullptr;
+    if (!lib || !rec)
+      return nullptr;
     for (std::string cand : {rec->getString().str(), "struct " + rec->getString().str(),
                              "union " + rec->getString().str()}) {
       if (!lib->definition(cand))
         continue;
       const llvm::json::Value *r = lib->resolve(llvm::json::Value(cand));
       const llvm::json::Object *o = r ? r->getAsObject() : nullptr;
-      const llvm::json::Object *body = o ? (o->getObject("struct") ? o->getObject("struct") : o->getObject("union"))
-                                         : nullptr;
-      const llvm::json::Object *consts = body ? body->getObject("consts") : nullptr;
-      if (auto set = consts ? consts->getString(field->getString()) : std::nullopt) {
-        std::string n = lib->constantName(*set, k->getSExtValue());
-        if (!n.empty())
-          return n;
-      }
-      return std::nullopt;
+      return o ? (o->getObject("struct") ? o->getObject("struct") : o->getObject("union")) : nullptr;
     }
-    return std::nullopt;
+    return nullptr;
+  }
+  // Kraftwerk: the type of the field a kraftwerk.field node names, through
+  // inline records ("Misc.VirtualSize"); null if unknown.
+  const llvm::json::Value *FieldType(const llvm::MDNode *md) const {
+    const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
+    const llvm::json::Object *body = RecordBody(md);
+    auto *field = body ? llvm::dyn_cast<llvm::MDString>(md->getOperand(1)) : nullptr;
+    if (!field)
+      return nullptr;
+    llvm::StringRef rest = field->getString();
+    while (body) {
+      auto [head, tail] = rest.split('.');
+      const llvm::json::Array *fs = body->getArray("fields");
+      const llvm::json::Value *t = nullptr;
+      for (size_t k = 0; fs && k < fs->size() && !t; ++k)
+        if (const llvm::json::Array *f = (*fs)[k].getAsArray(); f && f->size() >= 3)
+          if (auto n = (*f)[0].getAsString(); n && *n == head)
+            t = &(*f)[1];
+      if (!t)
+        return nullptr;
+      if (tail.empty())
+        return t;
+      // Into an inline or named record.
+      const llvm::json::Value *r = lib->resolve(*t);
+      const llvm::json::Object *o = r ? r->getAsObject() : nullptr;
+      body = o ? (o->getObject("struct") ? o->getObject("struct") : o->getObject("union")) : nullptr;
+      rest = tail;
+    }
+    return nullptr;
   }
   // Kraftwerk: a constant compared with the result of a call whose return
   // value has a constant set (GetLastError() == ERROR_ALREADY_EXISTS).
@@ -1559,8 +1593,36 @@ void Printer::InferTypes() {
     const llvm::json::Value *defType = nullptr, *useType = nullptr;
   };
   std::map<const llvm::Value *, Evidence> ev;
+  auto fieldOf = [&](const llvm::Value *ptr) -> std::pair<const llvm::json::Value *, std::string> {
+    auto *pi = llvm::dyn_cast<llvm::Instruction>(ptr);
+    const llvm::MDNode *md = pi ? pi->getMetadata("kraftwerk.field") : nullptr;
+    const llvm::json::Value *t = md ? FieldType(md) : nullptr;
+    if (!t)
+      return {nullptr, ""};
+    llvm::StringRef f = llvm::cast<llvm::MDString>(md->getOperand(1))->getString();
+    return {t, f.rsplit('.').second.empty() ? f.str() : f.rsplit('.').second.str()};
+  };
   for (auto &bb : F)
     for (auto &i : bb) {
+      // A field's value: loaded (defined with the field's type, named after
+      // it) or stored (a use of the type).
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&i)) {
+        if (auto [t, n] = fieldOf(ld->getPointerOperand()); t) {
+          ev[ld].def = lib->spell(*t);
+          ev[ld].defType = t;
+          ev[ld].names.insert(n);
+        }
+        continue;
+      }
+      if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i)) {
+        const llvm::Value *v = root(st->getValueOperand());
+        if (auto [t, n] = fieldOf(st->getPointerOperand()); t && llvm::isa<llvm::Instruction>(v)) {
+          ev[v].use.insert(lib->spell(*t));
+          ev[v].useType = t;
+          ev[v].names.insert(n);
+        }
+        continue;
+      }
       auto *c = llvm::dyn_cast<llvm::CallBase>(&i);
       const llvm::json::Object *e = c ? LibFunc(c) : nullptr;
       if (!e)

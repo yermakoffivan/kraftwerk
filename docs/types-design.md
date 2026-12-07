@@ -244,8 +244,12 @@ not when the phi is read in that block, by another phi of its block, or
 around a loop). The lift pipeline turns off SimplifyCFG's common-code
 sinking (`simplifycfg-sink-common`, process-wide): it merged the import
 calls of two branches into one call through a phi of the IAT slots, which
-no prototype matches. Still open: struct field types (loads), types of
-non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
+no prototype matches. A value loaded from a named struct field
+(`kraftwerk.field`, through inline records such as `Misc.VirtualSize`) is
+defined with the field's type and named after it (`WORD wMonth =
+lpSystemTime->wMonth;`); a value stored to one counts as a use of the
+field's type. Still open: the field at offset 0 (printed through the
+object's name, no `kraftwerk.field`), types of non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
 the self-contained option.
 
 ## Phase 7 (later): editing
