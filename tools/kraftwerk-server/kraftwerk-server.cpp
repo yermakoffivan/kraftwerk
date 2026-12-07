@@ -1970,9 +1970,9 @@ std::string simpleClassName(llvm::StringRef d) {
 
 /// A model answer made into a Java identifier (letters, digits, _ and $;
 /// snake_case becomes camelCase, PascalCase for classes).
-std::string javaIdentifier(llvm::StringRef in, bool pascal) {
+std::string javaIdentifier(llvm::StringRef in, bool pascalCase) {
   std::string out;
-  bool up = pascal;
+  bool up = pascalCase;
   for (char c : in.trim()) {
     if (llvm::isAlnum(c) || c == '$') {
       out += up ? llvm::toUpper(c) : c;
@@ -1983,7 +1983,7 @@ std::string javaIdentifier(llvm::StringRef in, bool pascal) {
   }
   if (!out.empty() && llvm::isDigit(out[0]))
     out = "_" + out;
-  if (!out.empty() && !pascal)
+  if (!out.empty() && !pascalCase)
     out[0] = llvm::toLower(out[0]);
   static const char *kKeywords[] = {
       "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char",
@@ -2292,8 +2292,8 @@ void runDexNaming(std::shared_ptr<DexSession> d, std::shared_ptr<NamingJob> job,
     taken.insert((arrow == std::string::npos ? "" : k.substr(0, arrow + 2)) + v);
   }
   auto apply = [&](const std::string &sym, const json::Object &obj,
-                   bool pascal) -> bool {
-    std::string n = javaIdentifier(obj.getString("name").value_or(""), pascal);
+                   bool pascalCase) -> bool {
+    std::string n = javaIdentifier(obj.getString("name").value_or(""), pascalCase);
     double conf = obj.getNumber("confidence").value_or(0.5);
     std::string comment = obj.getString("comment").value_or("").str();
     if (n.empty()) {
@@ -2310,7 +2310,7 @@ void runDexNaming(std::shared_ptr<DexSession> d, std::shared_ptr<NamingJob> job,
     {
       // Methods: unique within the class; classes: unique overall.
       std::lock_guard<std::mutex> g(nameMu);
-      std::string scope = pascal ? "" : sym.substr(0, sym.find("->") + 2);
+      std::string scope = pascalCase ? "" : sym.substr(0, sym.find("->") + 2);
       std::string base = n;
       for (unsigned i = 2; taken.count(scope + n); ++i)
         n = base + std::to_string(i);
@@ -2416,7 +2416,7 @@ void runDexNaming(std::shared_ptr<DexSession> d, std::shared_ptr<NamingJob> job,
       std::string user = classHeader(*classOf[sym]) + "\nMethod " + sym +
                          "\n\nCode:\n" + code;
       if (auto obj = ask(kDexMethodPrompt, user, sym))
-        apply(sym, *obj, /*pascal=*/false);
+        apply(sym, *obj, /*pascalCase=*/false);
       ++job->done;
     }
   };
@@ -2464,7 +2464,7 @@ void runDexNaming(std::shared_ptr<DexSession> d, std::shared_ptr<NamingJob> job,
           user += "  \"" + str + "\"\n";
       }
       if (auto obj = ask(kDexClassPrompt, user, c.descriptor))
-        apply(c.descriptor, *obj, /*pascal=*/true);
+        apply(c.descriptor, *obj, /*pascalCase=*/true);
       ++job->done;
     }
   };

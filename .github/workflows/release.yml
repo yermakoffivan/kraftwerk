@@ -183,7 +183,10 @@ jobs:
       - name: Smoke test
         shell: bash
         run: |
-          server=$(ls build-release/stage/*/bin/kraftwerk-server build-release/stage/*/bin/kraftwerk-server.exe 2>/dev/null | head -1)
+          # find gives the real file name (kraftwerk-server.exe on Windows,
+          # which the server itself needs to open its own file).
+          server=$(find build-release/stage -path '*/bin/*' -type f \( -name kraftwerk-server.exe -o -name kraftwerk-server \) | head -n 1)
+          if [ -z "$server" ]; then echo "smoke: no kraftwerk-server in the package" >&2; exit 1; fi
           scripts/smoke.sh "$server"
 
       # Saved even if the Kraftwerk build failed, so the LLVM build is kept.
