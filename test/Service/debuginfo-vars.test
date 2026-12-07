@@ -1,0 +1,77 @@
+# Debug info, phase 4 (docs/debuginfo-design.md): globals and stack
+# variables from a PDB and from DWARF, as applied types. Their offsets from
+# the entry stack pointer come from the x64 unwind info, the x86 frame
+# (VFRAME or EBP) or the DWARF CFI. A variable at the wrong offset would
+# leave its accesses unnamed: `n = i`, `local.flags` and `&local` show it
+# is where the code keeps it.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x64.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x64.obj /out:%t/x64.exe /pdb:%t/x64.pdb
+# RUN: clang --target=i686-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x86.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x86.obj /out:%t/x86.exe /pdb:%t/x86.pdb
+# RUN: clang --target=i686-pc-windows-msvc -O1 -fno-omit-frame-pointer -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x86fp.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x86fp.obj /out:%t/x86fp.exe /pdb:%t/x86fp.pdb
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/debuginfo.c -o %t/x64.so
+# RUN: clang --target=aarch64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/debuginfo.c -o %t/arm64.so
+
+# Globals: a record's fields and an int by name.
+# RUN: kraftwerk-server %t/x64.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_global","view":"c"}' | FileCheck %s --check-prefix=GLOBAL
+# RUN: kraftwerk-server %t/x64.so --tool=lift --tool-args='{"addr":"use_global","view":"c"}' | FileCheck %s --check-prefix=GLOBAL
+# RUN: kraftwerk-server %t/arm64.so --tool=lift --tool-args='{"addr":"use_global","view":"c"}' | FileCheck %s --check-prefix=GLOBAL
+# RUN: kraftwerk-server %t/x86.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_global","view":"c"}' | FileCheck %s --check-prefix=GLOBAL
+# GLOBAL: int use_global(int i) {
+# GLOBAL-DAG: g_cfg.flags
+# GLOBAL-DAG: g_count
+
+# A record on the stack, and an int and a pointer whose addresses are
+# passed on (x64 PE, x86-64 ELF, AArch64 ELF).
+# RUN: kraftwerk-server %t/x64.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=LOCAL
+# RUN: kraftwerk-server %t/x64.so --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=LOCAL
+# RUN: kraftwerk-server %t/arm64.so --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=LOCAL
+# LOCAL: struct config local; // at stack + 0x{{[0-9a-f]+}} (local_{{[0-9a-fA-F]+}})
+# LOCAL: init(&local);
+# LOCAL: return local.flags + {{.*}}local.name[
+# RUN: kraftwerk-server %t/x64.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=SCALARS
+# RUN: kraftwerk-server %t/x64.so --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=SCALARS
+# RUN: kraftwerk-server %t/arm64.so --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=SCALARS
+# SCALARS-DAG: int n; // at stack + 0x{{[0-9a-f]+}} (local_{{[0-9a-fA-F]+}})
+# SCALARS-DAG: char *p; // at stack + 0x{{[0-9a-f]+}} (local_{{[0-9a-fA-F]+}})
+# SCALARS: n = i;
+# SCALARS: touch(&n, &p);
+# SCALARS: return n +
+
+# x86 without a frame pointer (VFRAME: ESP on entry) and with EBP. The
+# x86 C view keeps stack addresses as 32-bit integers (not &local yet).
+# RUN: kraftwerk-server %t/x86.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=X86LOCAL
+# RUN: kraftwerk-server %t/x86fp.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=X86LOCAL
+# X86LOCAL: struct config local; // at stack + 0x{{[0-9a-f]+}} (local_{{[0-9a-fA-F]+}})
+# X86LOCAL: return local.flags +
+# RUN: kraftwerk-server %t/x86.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=X86SCALARS
+# RUN: kraftwerk-server %t/x86fp.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=X86SCALARS
+# X86SCALARS-DAG: int n; // at stack
+# X86SCALARS-DAG: char *p; // at stack
+# X86SCALARS: n = i;
+# X86SCALARS: p = 0x{{[0-9a-f]+}};
+# X86SCALARS: return n +
+
+# The project's applied types win over debug info's: another name and type
+# for n (at the offset its local_N gives).
+# RUN: kraftwerk-server %t/x64.so --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' > %t/scalars.c
+# RUN: %python %S/../Inputs/apply-local.py %t/scalars.c "int n" kraftwerk-server %t/x64.so use_scalars "unsigned int" count
+# RUN: kraftwerk-server %t/x64.so --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=USERVAR
+# USERVAR: unsigned int count; // at stack
+# USERVAR: count = i;
+# USERVAR: touch(&count, &p);
+
+# Without debug info: apply_type on an int global and a stack int (the
+# non-record applied types of docs/types-design.md, Phase 7).
+# RUN: cp %t/x64.so %t/plain.so
+# RUN: kraftwerk-server %t/plain.so --debug-info=off --tool=apply_type --tool-args='{"target":"global:g_count","decl":"int","var":"hits"}'
+# touch's body reads no register (an empty asm): its prototype passes them.
+# RUN: kraftwerk-server %t/plain.so --debug-info=off --tool=apply_type --tool-args='{"target":"touch","decl":"void touch(void *a, void *b)"}'
+# RUN: %python %S/../Inputs/apply-local.py %t/scalars.c "int n" kraftwerk-server %t/plain.so use_scalars int k --debug-info=off
+# RUN: kraftwerk-server %t/plain.so --debug-info=off --tool=lift --tool-args='{"addr":"use_global","view":"c"}' | FileCheck %s --check-prefix=PLAINGLOBAL
+# PLAINGLOBAL: + hits
+# RUN: kraftwerk-server %t/plain.so --debug-info=off --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=PLAINLOCAL
+# PLAINLOCAL: int k; // at stack
+# PLAINLOCAL: touch(&k,

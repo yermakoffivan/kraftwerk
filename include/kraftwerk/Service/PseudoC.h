@@ -35,14 +35,16 @@ struct PseudoC {
 /// `types`: the binary's platform types; calls of functions it declares get
 /// their header #included and constant arguments named (FILE_SHARE_READ,
 /// NULL). `readString(addr, unit)`: the C string at an address (for
-/// constant char pointer arguments), nullopt if there is none.
+/// constant char pointer arguments), nullopt if there is none. `entry`: the
+/// function's address (its applied stack variables, PrototypeDB).
 using StringReader = std::function<std::optional<std::string>(uint64_t addr, unsigned unit)>;
 PseudoC printPseudoC(llvm::Function &f, uint64_t base,
                      const std::vector<std::string> &paramTypes = {},
                      const std::string &retType = "",
                      const std::vector<std::string> &paramFirstFields = {},
                      const PrototypeDB *types = nullptr,
-                     const StringReader &readString = nullptr);
+                     const StringReader &readString = nullptr,
+                     uint64_t entry = 0);
 
 /// Pseudo C without the library's headers: its non-standard #include lines
 /// replaced by what the text uses from `lib`: forward declarations of

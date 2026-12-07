@@ -49,13 +49,14 @@ void dbg::finishSymbols(DebugImport &imp) {
 }
 
 std::optional<DebugImport> service::importDebugInfo(const DebugLocation &loc, StringRef path,
-                                                    const BinaryImage &image, std::string &error) {
+                                                    const BinaryImage &image, std::string &error,
+                                                    StringRef binaryPath) {
   std::optional<DebugImport> imp;
   const TypeLibrary *platform = TypeLibrary::get(platformLibraryName(image));
   if (loc.kind == DebugLocation::Kind::Pdb)
     imp = dbg::importPdb(path, image, platform, error);
   else if (loc.kind == DebugLocation::Kind::Dwarf)
-    imp = dbg::importDwarf(path, image, platform, error);
+    imp = dbg::importDwarf(path, image, platform, error, binaryPath);
   else
     error = "the binary names no debug info";
   if (!imp)

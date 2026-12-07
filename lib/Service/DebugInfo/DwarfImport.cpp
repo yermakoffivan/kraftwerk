@@ -5,7 +5,9 @@
 // low_pc / high_pc (inlined copies are not functions), named by their
 // linkage name (mangled C++) or name, following DW_AT_specification and
 // DW_AT_abstract_origin; globals are DW_TAG_variable with a DW_OP_addr (or
-// DW_OP_addrx) location.
+// DW_OP_addrx) location. Stack variables (phase 4) are DW_TAG_variable
+// children with a single DW_OP_fbreg / DW_OP_bregN location, placed relative
+// to the entry stack pointer through the CFI rows of their function.
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,6 +18,7 @@
 
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/DebugInfo/DWARF/DWARFContext.h"
+#include "llvm/DebugInfo/DWARF/DWARFDebugFrame.h"
 #include "llvm/DebugInfo/DWARF/DWARFDie.h"
 #include "llvm/DebugInfo/DWARF/DWARFUnit.h"
 #include "llvm/ADT/StringExtras.h"
@@ -95,6 +98,99 @@ std::optional<uint64_t> globalAddress(DWARFDie d) {
       return sa->Address;
   }
   return std::nullopt;
+}
+
+/// Where registers stand in a function's body relative to the entry stack
+/// pointer, from the CFI (.eh_frame / .debug_frame of the debug file or
+/// the binary). On entry the CFA is SP + `retBias` (the return address
+/// pushed on x86); a body row "CFA = R + k" puts R at entry + retBias - k.
+/// The largest k per register is the body's (the prolog grows it, the
+/// epilog shrinks it again).
+struct Frames {
+  std::vector<const DWARFDebugFrame *> tables;
+  int64_t retBias = 0;
+  std::map<uint64_t, std::map<uint32_t, int64_t>> cache;
+
+  const std::map<uint32_t, int64_t> *at(uint64_t func) {
+    auto [it, fresh] = cache.try_emplace(func);
+    if (!fresh)
+      return it->second.empty() ? nullptr : &it->second;
+    for (const DWARFDebugFrame *t : tables) {
+      for (const dwarf::FrameEntry &e : t->entries()) {
+        auto *fde = dyn_cast<dwarf::FDE>(&e);
+        if (!fde || func < fde->getInitialLocation() ||
+            func >= fde->getInitialLocation() + fde->getAddressRange())
+          continue;
+        auto table = dwarf::createUnwindTable(fde);
+        if (!table) {
+          consumeError(table.takeError());
+          continue;
+        }
+        for (const dwarf::UnwindRow &r : *table) {
+          const dwarf::UnwindLocation &cfa = r.getCFAValue();
+          if (cfa.getLocation() != dwarf::UnwindLocation::RegPlusOffset || cfa.getDereference())
+            continue;
+          auto [k, added] = it->second.try_emplace(cfa.getRegister(), cfa.getOffset());
+          if (!added)
+            k->second = std::max<int64_t>(k->second, cfa.getOffset());
+        }
+        if (!it->second.empty())
+          return &it->second;
+      }
+    }
+    return nullptr;
+  }
+  /// Register `reg`'s body value minus the entry SP.
+  std::optional<int64_t> regOffset(uint64_t func, uint32_t reg) {
+    const auto *m = at(func);
+    if (!m)
+      return std::nullopt;
+    auto it = m->find(reg);
+    if (it == m->end())
+      return std::nullopt;
+    return retBias - it->second;
+  }
+};
+
+/// A location or frame base expression of one operation: the CFA, or a
+/// register plus an offset (DW_OP_regN as a frame base is that register).
+struct Base {
+  bool cfa = false;
+  uint32_t reg = 0;
+  int64_t off = 0;
+};
+std::optional<Base> singleBase(ArrayRef<uint8_t> b, bool isFrameBase) {
+  if (b.empty())
+    return std::nullopt;
+  const uint8_t *p = b.data() + 1, *end = b.data() + b.size();
+  unsigned n = 0;
+  uint8_t op = b[0];
+  Base r;
+  if (isFrameBase && op == dwarf::DW_OP_call_frame_cfa && b.size() == 1) {
+    r.cfa = true;
+    return r;
+  }
+  if (isFrameBase && op >= dwarf::DW_OP_reg0 && op <= dwarf::DW_OP_reg31 && b.size() == 1) {
+    r.reg = op - dwarf::DW_OP_reg0;
+    return r;
+  }
+  if (isFrameBase && op == dwarf::DW_OP_regx) {
+    r.reg = uint32_t(decodeULEB128(p, &n, end));
+    return p + n == end ? std::optional<Base>(r) : std::nullopt;
+  }
+  if (op >= dwarf::DW_OP_breg0 && op <= dwarf::DW_OP_breg31) {
+    r.reg = op - dwarf::DW_OP_breg0;
+  } else if (op == dwarf::DW_OP_bregx) {
+    r.reg = uint32_t(decodeULEB128(p, &n, end));
+    p += n;
+  } else if (op == dwarf::DW_OP_fbreg && !isFrameBase) {
+    r.cfa = true; // marks "the frame base"; resolved by the caller
+    r.reg = ~0u;
+  } else {
+    return std::nullopt;
+  }
+  r.off = decodeSLEB128(p, &n, end);
+  return p + n == end ? std::optional<Base>(r) : std::nullopt;
 }
 
 /// DWARF types as type library expressions (docs/debuginfo-design.md,
@@ -443,7 +539,8 @@ struct DwarfTypes {
 } // namespace
 
 std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &image,
-                                               const TypeLibrary *platform, std::string &error) {
+                                               const TypeLibrary *platform, std::string &error,
+                                               StringRef binaryPath) {
   auto buf = MemoryBuffer::getFile(path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
   if (!buf) {
     error = "cannot read " + path.str();
@@ -467,6 +564,89 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
   uint64_t ptrSize = image.arch() == BinaryImage::Arch::X86_32 || image.arch() == BinaryImage::Arch::ARM ? 4 : 8;
   dbg::TypeSink sink(platform, imp);
   DwarfTypes types{*ctx, sink, ptrSize, {}, {}, false, {}};
+  // CFI for stack variables: the debug file's, then the binary's (a split
+  // debug file keeps .eh_frame as NOBITS).
+  Frames frames;
+  if (image.arch() == BinaryImage::Arch::X86_64)
+    frames.retBias = 8;
+  else if (image.arch() == BinaryImage::Arch::X86_32)
+    frames.retBias = 4;
+  std::unique_ptr<MemoryBuffer> binBuf;
+  std::unique_ptr<object::ObjectFile> binObj;
+  std::unique_ptr<DWARFContext> binCtx;
+  auto addFrames = [&](DWARFContext &c) {
+    for (bool eh : {false, true}) {
+      auto t = eh ? c.getEHFrame() : c.getDebugFrame();
+      if (!t)
+        consumeError(t.takeError());
+      else if (*t && !(*t)->entries().empty())
+        frames.tables.push_back(*t);
+    }
+  };
+  addFrames(*ctx);
+  if (!binaryPath.empty() && binaryPath != path)
+    if (auto bb = MemoryBuffer::getFile(binaryPath, false, false)) {
+      binBuf = std::move(*bb);
+      if (auto bo = openObject(binBuf->getMemBufferRef(), image)) {
+        binObj = std::move(*bo);
+        binCtx = DWARFContext::create(*binObj, DWARFContext::ProcessDebugRelocations::Process, nullptr, "",
+                                      [](Error e) { consumeError(std::move(e)); },
+                                      [](Error e) { consumeError(std::move(e)); });
+        addFrames(*binCtx);
+      } else {
+        consumeError(bo.takeError());
+      }
+    }
+  unsigned unplaced = 0;
+  // A function's stack variables (not those of inlined copies).
+  auto stackVars = [&](DWARFDie fn, uint64_t lo) {
+    std::optional<Base> fb;
+    if (auto a = fn.find(dwarf::DW_AT_frame_base))
+      if (auto blk = a->getAsBlock())
+        fb = singleBase(*blk, true);
+    std::vector<DWARFDie> work{fn};
+    while (!work.empty()) {
+      DWARFDie d = work.back();
+      work.pop_back();
+      for (DWARFDie c : d.children()) {
+        dwarf::Tag t = c.getTag();
+        if (t == dwarf::DW_TAG_lexical_block) {
+          work.push_back(c);
+          continue;
+        }
+        if (t != dwarf::DW_TAG_variable)
+          continue;
+        auto a = c.find(dwarf::DW_AT_location);
+        auto blk = a ? a->getAsBlock() : std::nullopt;
+        if (!blk)
+          continue; // none, or a location list: no single stack home
+        auto loc = singleBase(*blk, false);
+        if (!loc)
+          continue;
+        std::optional<int64_t> at;
+        if (loc->reg == ~0u) { // DW_OP_fbreg
+          if (fb && fb->cfa)
+            at = frames.retBias + loc->off;
+          else if (fb)
+            if (auto r = frames.regOffset(lo, fb->reg))
+              at = *r + fb->off + loc->off;
+        } else if (auto r = frames.regOffset(lo, loc->reg)) {
+          at = *r + loc->off;
+        }
+        const char *n = c.getShortName();
+        DWARFDie vt;
+        if (auto f = c.findRecursively(dwarf::DW_AT_type))
+          vt = c.getAttributeValueAsReferencedDie(*f);
+        if (!at || !n || !vt) {
+          unplaced += !at;
+          continue;
+        }
+        std::string off = *at < 0 ? "-" + utohexstr(uint64_t(-*at), true) : utohexstr(uint64_t(*at), true);
+        sink.addApplied("local:" + utohexstr(lo, true) + ":" + off,
+                        json::Object{{"type", types.type(vt)}, {"var", n}});
+      }
+    }
+  };
   for (const auto &cu : ctx->compile_units()) {
     for (const DWARFDebugInfoEntry &e : cu->dies()) {
       DWARFDie d(cu.get(), &e);
@@ -485,6 +665,7 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
           const char *shortName = d.getShortName();
           sink.addApplied("func:" + utohexstr(lo, /*LowerCase=*/true),
                           json::Object{{"func", types.prototype(d, shortName ? shortName : n)}});
+          stackVars(d, lo);
         }
       } else if (tag == dwarf::DW_TAG_variable) {
         if (d.find(dwarf::DW_AT_declaration))
@@ -499,11 +680,19 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
         if (DWARFDie t = d.getAttributeValueAsReferencedDie(dwarf::DW_AT_type))
           size = t.getTypeSize(ptrSize).value_or(0);
         imp.symbols.push_back({*a, size, n, false});
+        if (DWARFDie t = d.getAttributeValueAsReferencedDie(dwarf::DW_AT_type)) {
+          const char *shortName = d.getShortName();
+          sink.addApplied("global:" + utohexstr(*a, true),
+                          json::Object{{"type", types.type(t)}, {"var", shortName ? shortName : n}});
+        }
       }
     }
   }
   if (imp.symbols.empty())
     imp.warnings.push_back("no functions or globals with addresses in the DWARF");
+  if (unplaced)
+    imp.warnings.push_back(std::to_string(unplaced) +
+                           " stack variables skipped (no frame information for their base register)");
   // Named types nothing above referred to (the Types pane shows them all).
   for (const auto &cu : ctx->compile_units())
     for (const DWARFDebugInfoEntry &e : cu->dies()) {

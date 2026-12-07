@@ -32,8 +32,10 @@
 #include "llvm/DebugInfo/PDB/Native/RawConstants.h"
 #include "llvm/DebugInfo/PDB/Native/SymbolStream.h"
 #include "llvm/Object/COFF.h"
+#include "llvm/Support/Endian.h"
 
 #include <map>
+#include <set>
 
 using namespace llvm;
 using namespace llvm::codeview;
@@ -509,6 +511,71 @@ struct PdbTypes {
   }
 };
 
+/// Where a procedure's frame registers stand in its body relative to the
+/// entry stack pointer (which points at the return address).
+struct FrameRegs {
+  std::optional<int64_t> sp, fp;
+};
+
+/// x64: from the procedure's UNWIND_INFO (docs/debuginfo-design.md, "Stack
+/// variables"): the pushes and allocations of the prolog give RSP, a
+/// UWOP_SET_FPREG the frame register (RSP at that point + 16 * offset).
+FrameRegs x64Frame(const BinaryImage &image, uint64_t func, const FrameProcSym *fp) {
+  FrameRegs f;
+  auto ui = image.unwindInfoFor(func);
+  if (!ui) {
+    // A leaf without unwind info moves no stack pointer.
+    if (fp && fp->TotalFrameBytes == 0 && fp->BytesOfCalleeSavedRegisters == 0)
+      f.sp = 0;
+    return f;
+  }
+  ArrayRef<uint8_t> b = image.bytesAt(*ui);
+  if (b.size() < 4 || ((b[0] >> 3) & 0x4 /*UNW_FLAG_CHAININFO*/))
+    return f;
+  unsigned count = b[2], frameReg = b[3] & 0xf, frameOff = b[3] >> 4;
+  if (b.size() < 4 + 2 * size_t(count))
+    return f;
+  // The codes, latest first: (stack growth, sets the frame register).
+  std::vector<std::pair<int64_t, bool>> ops;
+  for (unsigned i = 0; i < count;) {
+    uint8_t op = b[5 + 2 * i] & 0xf, info = b[5 + 2 * i] >> 4;
+    auto slot = [&](unsigned k) -> uint32_t {
+      return i + k < count ? support::endian::read16le(b.data() + 4 + 2 * (i + k)) : 0;
+    };
+    switch (op) {
+    case 0: ops.push_back({8, false}); i += 1; break;                   // PUSH_NONVOL
+    case 1:                                                              // ALLOC_LARGE
+      if (info == 0) { ops.push_back({int64_t(slot(1)) * 8, false}); i += 2; }
+      else { ops.push_back({int64_t(slot(1) | (slot(2) << 16)), false}); i += 3; }
+      break;
+    case 2: ops.push_back({int64_t(info) * 8 + 8, false}); i += 1; break; // ALLOC_SMALL
+    case 3: ops.push_back({0, true}); i += 1; break;                     // SET_FPREG
+    case 4: case 6: case 8: i += 2; break;  // SAVE_NONVOL, EPILOG (v2), SAVE_XMM128
+    case 5: case 7: case 9: i += 3; break;  // the _FAR forms
+    default: return f;                      // PUSH_MACHFRAME: an interrupt frame
+    }
+  }
+  int64_t depth = 0;
+  for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+    depth += it->first;
+    if (it->second && frameReg == 5 /*RBP*/)
+      f.fp = -depth + 16 * int64_t(frameOff);
+  }
+  f.sp = -depth;
+  return f;
+}
+
+/// x86: EBP after the standard `push ebp; mov ebp, esp` (entry - 4); other
+/// prologs (frame pointer omitted) are not followed.
+FrameRegs x86Frame(const BinaryImage &image, uint64_t func) {
+  FrameRegs f;
+  ArrayRef<uint8_t> b = image.bytesAt(func);
+  if (b.size() >= 3 && b[0] == 0x55 &&
+      ((b[1] == 0x8b && b[2] == 0xec) || (b[1] == 0x89 && b[2] == 0xe5)))
+    f.fp = -4;
+  return f;
+}
+
 /// Decorated C++ names ("?f@ns@@YAHH@Z") are the linkage names; C publics
 /// (x86 "_check", "_f@8") only decorate the name the procedure already has.
 bool isCxxDecorated(StringRef n) { return n.starts_with("?"); }
@@ -669,6 +736,12 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
 
   // Module streams: procedures and globals with their names and extents.
   std::map<uint64_t, bool> named;
+  unsigned unplaced = 0;
+  auto addGlobal = [&](uint64_t a, const DataSym &data) {
+    if (types && !data.Type.isNoneType())
+      sink.addApplied("global:" + utohexstr(a, true),
+                      json::Object{{"type", types->type(data.Type)}, {"var", data.Name.str()}});
+  };
   const pdb::DbiModuleList &mods = dbi->modules();
   for (uint32_t i = 0; i < mods.getModuleCount(); ++i) {
     pdb::DbiModuleDescriptor desc = mods.getModuleDescriptor(i);
@@ -684,16 +757,85 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
       continue;
     }
     bool hadError = false;
-    // The procedure being read: scope depth, its type, parameter names.
-    unsigned depth = 0;
+    // The procedure being read: scope depth, its type, parameter names,
+    // stack variables (register-relative; FramePtr: the S_FRAMEPROC's
+    // frame register).
+    unsigned depth = 0, inlineDepth = 0;
+    static constexpr uint16_t FramePtr = 0xffff;
+    struct StackVar {
+      std::string name;
+      TypeIndex type;
+      uint16_t reg = 0;
+      int64_t off = 0;
+      bool conflict = false;
+    };
     struct Proc {
       uint64_t addr = 0;
       std::string name;
       TypeIndex type;
       bool isId = false;
       std::vector<std::pair<std::string, TypeIndex>> params, regrels;
+      std::optional<FrameProcSym> frame = {};
+      std::vector<StackVar> vars = {};
+      bool pendingLocal = false; // the last S_LOCAL awaits its ranges
     };
     std::optional<Proc> proc;
+    auto inBody = [&] { return proc && depth >= 1 && inlineDepth == 0; };
+    // A stack variable's home from one more S_DEFRANGE_*: the same each
+    // time, or none.
+    auto range = [&](uint16_t reg, int64_t off) {
+      if (!inBody() || !proc->pendingLocal || proc->vars.empty())
+        return;
+      StackVar &v = proc->vars.back();
+      if (v.reg == 0) {
+        v.reg = reg;
+        v.off = off;
+      } else if (v.reg != reg || v.off != off) {
+        v.conflict = true;
+      }
+    };
+    auto emitVars = [&](const Proc &p) {
+      if (!types || p.vars.empty())
+        return;
+      FrameRegs fr;
+      CPUType cpu = CPUType::X64;
+      if (image.arch() == BinaryImage::Arch::X86_64) {
+        fr = x64Frame(image, p.addr, p.frame ? &*p.frame : nullptr);
+      } else if (image.arch() == BinaryImage::Arch::X86_32) {
+        fr = x86Frame(image, p.addr);
+        cpu = CPUType::Intel80386;
+      } else {
+        return;
+      }
+      std::set<int64_t> seen;
+      for (const StackVar &v : p.vars) {
+        if (v.conflict || !v.reg || v.name.empty())
+          continue;
+        RegisterId reg = RegisterId(v.reg);
+        if (v.reg == FramePtr) {
+          if (!p.frame)
+            continue;
+          reg = p.frame->getLocalFramePtrReg(cpu);
+        }
+        std::optional<int64_t> base;
+        if (reg == RegisterId::RSP || reg == RegisterId::ESP)
+          base = cpu == CPUType::X64 ? fr.sp : std::nullopt;
+        else if (reg == RegisterId::RBP || reg == RegisterId::EBP)
+          base = fr.fp;
+        else if (reg == RegisterId::VFRAME && cpu == CPUType::Intel80386)
+          base = 0; // x86 without a frame pointer: ESP on entry
+        if (!base) {
+          ++unplaced;
+          continue;
+        }
+        int64_t at = *base + v.off;
+        // At or above the return address: parameters and their home area.
+        if (at >= 0 || !seen.insert(at).second)
+          continue;
+        sink.addApplied("local:" + utohexstr(p.addr, true) + ":-" + utohexstr(uint64_t(-at), true),
+                        json::Object{{"type", types->type(v.type)}, {"var", v.name}});
+      }
+    };
     for (const CVSymbol &sym : mod.symbols(&hadError)) {
       switch (sym.kind()) {
       case S_GPROC32:
@@ -719,38 +861,103 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
                       sym.kind() == S_GPROC32_ID || sym.kind() == S_LPROC32_ID, {}, {}};
         break;
       }
-      case S_BLOCK32:
-      case S_THUNK32:
       case S_INLINESITE:
       case S_INLINESITE2:
+        ++inlineDepth;
+        ++depth;
+        break;
+      case S_BLOCK32:
+      case S_THUNK32:
       case S_SEPCODE:
       case S_WITH32:
         ++depth;
         break;
+      case S_INLINESITE_END:
+        if (inlineDepth)
+          --inlineDepth;
+        [[fallthrough]];
       case S_END:
       case S_PROC_ID_END:
-      case S_INLINESITE_END:
         if (depth && --depth == 0 && proc) {
           if (types)
             prototype(*types, ids, *proc, sink);
+          emitVars(*proc);
           proc.reset();
         }
         break;
-      case S_LOCAL:
+      case S_FRAMEPROC:
         if (proc && depth == 1)
-          if (auto l = SymbolDeserializer::deserializeAs<LocalSym>(sym);
-              l && (l->Flags & LocalSymFlags::IsParameter) != LocalSymFlags::None)
+          if (auto f = SymbolDeserializer::deserializeAs<FrameProcSym>(sym))
+            proc->frame = *f;
+          else
+            consumeError(f.takeError());
+        break;
+      case S_LOCAL:
+        if (proc)
+          proc->pendingLocal = false;
+        if (auto l = SymbolDeserializer::deserializeAs<LocalSym>(sym)) {
+          bool param = (l->Flags & LocalSymFlags::IsParameter) != LocalSymFlags::None;
+          if (proc && depth == 1 && param)
             proc->params.push_back({l->Name.str(), l->Type});
+          if (inBody() && !param) {
+            proc->vars.push_back({l->Name.str(), l->Type, 0, 0, false});
+            proc->pendingLocal = true;
+          }
+        } else {
+          consumeError(l.takeError());
+        }
+        break;
+      case S_DEFRANGE_FRAMEPOINTER_REL:
+        if (auto d = SymbolDeserializer::deserializeAs<DefRangeFramePointerRelSym>(sym))
+          range(FramePtr, d->Hdr.Offset);
+        else
+          consumeError(d.takeError());
+        break;
+      case S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE:
+        if (auto d = SymbolDeserializer::deserializeAs<DefRangeFramePointerRelFullScopeSym>(sym))
+          range(FramePtr, d->Offset);
+        else
+          consumeError(d.takeError());
+        break;
+      case S_DEFRANGE_REGISTER_REL:
+        if (auto d = SymbolDeserializer::deserializeAs<DefRangeRegisterRelSym>(sym)) {
+          if (!d->hasSpilledUDTMember())
+            range(d->Hdr.Register, d->Hdr.BasePointerOffset);
+        } else {
+          consumeError(d.takeError());
+        }
+        break;
+      case S_DEFRANGE_REGISTER:
+      case S_DEFRANGE_SUBFIELD_REGISTER:
+      case S_DEFRANGE_SUBFIELD:
+      case S_DEFRANGE:
+        // Lives in a register (part of the time): no single stack home.
+        if (inBody() && proc->pendingLocal && !proc->vars.empty())
+          proc->vars.back().conflict = true;
         break;
       case S_REGREL32:
-        if (proc && depth == 1)
-          if (auto l = SymbolDeserializer::deserializeAs<RegRelativeSym>(sym))
+        if (proc)
+          proc->pendingLocal = false;
+        if (auto l = SymbolDeserializer::deserializeAs<RegRelativeSym>(sym)) {
+          if (proc && depth == 1)
             proc->regrels.push_back({l->Name.str(), l->Type});
+          if (inBody())
+            proc->vars.push_back({l->Name.str(), l->Type, uint16_t(l->Register), int64_t(int32_t(l->Offset)), false});
+        } else {
+          consumeError(l.takeError());
+        }
         break;
       case S_BPREL32:
-        if (proc && depth == 1)
-          if (auto l = SymbolDeserializer::deserializeAs<BPRelativeSym>(sym))
+        if (proc)
+          proc->pendingLocal = false;
+        if (auto l = SymbolDeserializer::deserializeAs<BPRelativeSym>(sym)) {
+          if (proc && depth == 1)
             proc->regrels.push_back({l->Name.str(), l->Type});
+          if (inBody())
+            proc->vars.push_back({l->Name.str(), l->Type, uint16_t(RegisterId::EBP), l->Offset, false});
+        } else {
+          consumeError(l.takeError());
+        }
         break;
       case S_UDT:
         if (auto u = SymbolDeserializer::deserializeAs<UDTSym>(sym); u && depth == 0)
@@ -771,6 +978,7 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
           name = p->second;
         r.add(*a, 0, name, false);
         named[*a] = true;
+        addGlobal(*a, *data);
         break;
       }
       default:
@@ -789,6 +997,7 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
       name = p->second;
     r.add(*a, 0, name, false);
     named[*a] = true;
+    addGlobal(*a, data);
   }
   // Publics without a procedure or data record (assembly, stripped modules).
   for (const auto &[a, n] : publics)
@@ -805,6 +1014,9 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
         types->type(*ti);
     }
   }
+  if (unplaced)
+    imp.warnings.push_back(std::to_string(unplaced) +
+                           " stack variables skipped (frame register not followed)");
   imp.entries = sink.finish();
   return imp;
 }

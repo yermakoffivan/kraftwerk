@@ -28,6 +28,16 @@ int use_local(int i) {
   return local.flags + local.name[i & 15];
 }
 
+// Stack variables that are not records (their addresses escape: they stay
+// in memory).
+__attribute__((noinline)) void touch(void *a, void *b) { asm volatile("" ::"r"(a), "r"(b) : "memory"); }
+int use_scalars(int i) {
+  int n = i;
+  char *p = g_cfg.name;
+  touch(&n, &p);
+  return n + p[1];
+}
+
 // Types: a typedef, an enum, bit-fields and an anonymous union.
 typedef struct config config_t;
 enum mode { MODE_OFF, MODE_ON = 4, MODE_AUTO = -1 };
@@ -48,6 +58,6 @@ int classify(const config_t *c, enum mode m, struct packet *p) {
 #ifdef _WIN32
 int mainCRTStartup(void) {
   struct packet p = {1, 1, 20, {7}};
-  return check(&g_cfg, 3) + use_global(1) + use_local(2) + classify(&g_cfg, MODE_ON, &p);
+  return check(&g_cfg, 3) + use_global(1) + use_local(2) + use_scalars(3) + classify(&g_cfg, MODE_ON, &p);
 }
 #endif

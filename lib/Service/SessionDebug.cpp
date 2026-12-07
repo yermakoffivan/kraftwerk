@@ -147,7 +147,7 @@ std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool
   }
   std::string error;
   auto img = image();
-  auto imp = importDebugInfo(loc, file, *img, error);
+  auto imp = importDebugInfo(loc, file, *img, error, filePath);
   if (!imp)
     return error;
   if (!loc.found)

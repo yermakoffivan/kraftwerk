@@ -151,6 +151,28 @@ void BinaryImage::addExceptionTableFunctions() {
   }
 }
 
+std::optional<uint64_t> BinaryImage::unwindInfoFor(uint64_t func) const {
+  if (!peBase || !peExceptionRVA || !peExceptionSize || func < peBase)
+    return std::nullopt;
+  uint64_t rva = func - peBase;
+  // Sorted by start address (the loader requires it): a binary search.
+  uint32_t lo = 0, hi = peExceptionSize / 12;
+  while (lo < hi) {
+    uint32_t mid = (lo + hi) / 2;
+    ArrayRef<uint8_t> b = bytesAt(peBase + peExceptionRVA + uint64_t(mid) * 12);
+    if (b.size() < 12)
+      return std::nullopt;
+    uint32_t begin = support::endian::read32le(b.data());
+    if (begin == rva)
+      return peBase + (support::endian::read32le(b.data() + 8) & ~1u);
+    if (begin < rva)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return std::nullopt;
+}
+
 Expected<BinaryImage> BinaryImage::load(StringRef path) {
   auto buf = MemoryBuffer::getFile(path, /*IsText=*/false,
                                    /*RequiresNullTerminator=*/false);

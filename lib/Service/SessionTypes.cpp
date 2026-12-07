@@ -91,9 +91,45 @@ std::optional<std::string> appliedLine(const std::string &key, const Session::Ap
   return std::nullopt;
 }
 
-// The platform library of an image, whatever it is routed to.
+// The platform library of an image, whatever it is routed to. A platform
+// without an embedded library (linux-arm64, macOS) gets one of the C
+// builtins only, "PLATFORM-builtins", as the base of the debug and user
+// overlays (the image itself keeps no library until they exist).
 const TypeLibrary *platformLibrary(const BinaryImage &img) {
-  return TypeLibrary::get(platformLibraryName(img));
+  std::string name = platformLibraryName(img);
+  if (const TypeLibrary *lib = TypeLibrary::get(name))
+    return lib;
+  std::string bname = name + "-builtins";
+  if (const TypeLibrary *lib = TypeLibrary::get(bname))
+    return lib;
+  bool p32 = img.arch() == BinaryImage::Arch::X86_32 || img.arch() == BinaryImage::Arch::ARM;
+  bool longIs8 = !p32 && !img.isPE();
+  auto [plat, arch] = llvm::StringRef(name).split('-');
+  std::string text = "{\"kind\":\"header\",\"arch\":\"" + arch.str() +
+                     "\",\"format\":2,\"platform\":\"" + plat.str() + "\",\"pointer\":" +
+                     (p32 ? "4" : "8") + ",\"sources\":[\"C builtins\"]}\n";
+  auto builtin = [&](const char *n, const char *cls, int sign, unsigned size) {
+    text += std::string("{\"kind\":\"type\",\"name\":\"") + n + "\",\"def\":{\"builtin\":{\"class\":\"" +
+            cls + "\"" + (sign < 0 ? "" : sign ? ",\"signed\":true" : ",\"signed\":false") +
+            ",\"size\":" + std::to_string(size) + "}}}\n";
+  };
+  // Sorted by name, as the loader expects.
+  builtin("_Bool", "int", 0, 1);
+  builtin("char", "int", img.arch() == BinaryImage::Arch::AArch64 || img.arch() == BinaryImage::Arch::ARM ? 0 : 1, 1);
+  builtin("double", "fp", -1, 8);
+  builtin("float", "fp", -1, 4);
+  builtin("int", "int", 1, 4);
+  builtin("long", "int", 1, longIs8 ? 8 : 4);
+  builtin("long long", "int", 1, 8);
+  builtin("short", "int", 1, 2);
+  builtin("signed char", "int", 1, 1);
+  builtin("unsigned char", "int", 0, 1);
+  builtin("unsigned int", "int", 0, 4);
+  builtin("unsigned long", "int", 0, longIs8 ? 8 : 4);
+  builtin("unsigned long long", "int", 0, 8);
+  builtin("unsigned short", "int", 0, 2);
+  builtin("void", "void", -1, 0);
+  return TypeLibrary::add(TypeLibrary::fromText(std::move(text), bname));
 }
 
 } // namespace

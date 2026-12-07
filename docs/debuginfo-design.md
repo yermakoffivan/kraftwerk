@@ -1,6 +1,6 @@
 # Debug info: PDB and DWARF (plan)
 
-Status: phases 1-3 done (2026-12-07); phases 4-6 open. Read
+Status: phases 1-4 done (2026-12-07); phases 5-6 open. Read
 `docs/HANDOVER.md`, then `docs/types-design.md` (Phase 7: overlays, applied
 types), then this. What was built differs from the plan below in a few
 places; see the "Phase N as built" sections.
@@ -549,18 +549,58 @@ to load it. An explicit request by the user through the agent is fine.
   the `fieldAt` call sites. C++ classes (methods, `this`, templates) are
   converted but not tested yet.
 
+## Phase 4 as built (2026-12-07)
+
+- Globals: `applied global:ADDR {type, var}` from DWARF `DW_OP_addr` /
+  `addrx` variables and from PDB `S_GDATA32` / `S_LDATA32` (modules and
+  the symbol record stream).
+- Stack variables: `applied local:FUNC:-OFF {type, var}`, OFF from the
+  entry stack pointer (pointing at the return address), parameters and
+  anything at or above the return address skipped.
+  - DWARF: a single `DW_OP_fbreg N` (frame base `DW_OP_call_frame_cfa`,
+    `DW_OP_regN` or `DW_OP_bregN`) or `DW_OP_bregN`. CFA = entry SP +
+    8 (x86-64), + 4 (i386), + 0 (AArch64, ARM); a register R comes from
+    the FDE rows "CFA = R + k" (the largest k: the body's), so
+    R = entry + bias - k. CFI from the debug file, else the binary's
+    `.eh_frame` (`importDebugInfo` takes the binary's path). Location
+    lists are skipped (no single home); counted in a warning when the
+    base register has no CFI row.
+  - PDB: `S_REGREL32`, `S_BPREL32`, and `S_LOCAL` followed by
+    `S_DEFRANGE_FRAMEPOINTER_REL(_FULL_SCOPE)` / `S_DEFRANGE_REGISTER_REL`
+    (all ranges the same home; any register range drops it); inline site
+    locals skipped. x64: RSP and RBP from the procedure's `UNWIND_INFO`
+    (`BinaryImage::unwindInfoFor`; pushes, `ALLOC_*`, `SET_FPREG`),
+    a leaf without unwind info and an empty `S_FRAMEPROC` has RSP at
+    entry. x86: `VFRAME` (clang without a frame pointer) is ESP on entry;
+    EBP after a standard `push ebp; mov ebp, esp` is entry - 4; ESP
+    without VFRAME is not followed (warning).
+- Non-record applied types (the handover todo; also `apply_type`):
+  - globals: a load or store of the whole variable prints its name
+    (`g_count`), or `*(TYPE *)ADDR` without one;
+  - stack scalars with a name become objects in `nameStructArgs`
+    (`kraftwerk.scalar` = type, size on the slot's address): declared as
+    `int n;  // at stack + 0xffac (local_c)`, their address `&n`, whole
+    accesses `n`; a slot the printer already made a local takes the type
+    and name instead (`ApplyDeclaredLocals`, rare after promotion).
+- Fixed on the way: the printer named slots `local_N` from the x86-64
+  entry SP on every architecture; LiftPipeline now passes its own
+  (`kraftwerk.entry_sp`), so i386 and AArch64 `local_N` match what
+  `apply_type` places. A platform without an embedded library
+  (linux-arm64, macOS) gets a builtins-only base ("PLATFORM-builtins")
+  for the debug and user overlays: AArch64 ELF now gets debug types and
+  prototypes at all.
+- Test: `test/Service/debuginfo-vars.test` (x64 PE, x86 PE with and
+  without a frame pointer, x86-64 ELF, AArch64 ELF; user applied types
+  win; `apply_type` int global and stack int without debug info;
+  `test/Inputs/apply-local.py` reads the local_N from a listing).
+- Open: the i386 C view keeps stack addresses as 32-bit integers, so
+  `&local` and record elements at variable indexes stay arithmetic there;
+  a constant address stored into a pointer variable prints as a number
+  (`p = 0x3528`, not `g_cfg.name`).
+
 ## Open points to settle while implementing
 
-- **Non-record types on globals and stack variables** (from debug info
-  and from Phase 7's `apply_type`, which already stores them): today only
-  records change the pseudo C. With debug info this matters much more
-  (most locals are `int` or pointers). Plan:
-  - the printer's locals take a declared type and name from
-    `appliedLocals` when the slot size matches (`local_types`);
-  - globals get a typed load/store expression (`g_count` instead of
-    `*(uint32_t *)0x402010`).
-  
-  This is the todo item in the handover; do it before or with phase 4.
+- Non-record types on globals and stack variables: done in phase 4.
 - **Where debug names show up:** the disassembly and functions list use
   them, so it must be clear where a name came from. The Functions pane
   could tag the source (`pdb`, `dwarf`).

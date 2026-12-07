@@ -114,14 +114,18 @@ struct DebugImport {
 
 /// Reads `path` (a PDB or a file with DWARF) for `image`. Nullopt with
 /// `error` set if it cannot be read.
+/// `binaryPath`: the binary's file (DWARF: its .eh_frame for stack
+/// variables when the debug file has none).
 std::optional<DebugImport> importDebugInfo(const DebugLocation &loc, llvm::StringRef path,
-                                           const BinaryImage &image, std::string &error);
+                                           const BinaryImage &image, std::string &error,
+                                           llvm::StringRef binaryPath = "");
 
 namespace dbg {
 std::optional<DebugImport> importPdb(llvm::StringRef path, const BinaryImage &image,
                                      const TypeLibrary *platform, std::string &error);
 std::optional<DebugImport> importDwarf(llvm::StringRef path, const BinaryImage &image,
-                                       const TypeLibrary *platform, std::string &error);
+                                       const TypeLibrary *platform, std::string &error,
+                                       llvm::StringRef binaryPath);
 /// Sorts by address and keeps one symbol per address (functions first,
 /// then the first name seen).
 void finishSymbols(DebugImport &imp);

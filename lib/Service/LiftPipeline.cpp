@@ -2271,8 +2271,10 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
     struct Obj {
       llvm::AllocaInst *base;
       int64_t off;
-      const RecordType *rec;
+      const RecordType *rec; // null: a declared scalar (`type`, `size`)
       std::string var;
+      std::string type = {};
+      unsigned size = 0;
     };
     std::vector<Obj> objs;
     std::map<std::string, unsigned> counts;
@@ -2331,12 +2333,19 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
             return nullptr;
           }())
         for (const PrototypeDB::AppliedVar &v : db.appliedLocals(entry)) {
-          if (!v.rec || v.rec->fields.empty())
-            continue;
           int64_t off = entrySp + v.offset;
+          // Not a record (int, a pointer): an object of its own when it
+          // has a name (the printer types the slot or names its address).
+          if (!v.rec) {
+            if (!v.var.empty() && v.size && v.size <= 16)
+              objs.push_back({frame, off, nullptr, v.var, v.type, v.size});
+            continue;
+          }
+          if (v.rec->fields.empty())
+            continue;
           bool dup = false;
           for (Obj &o : objs)
-            if (o.base == frame && o.off == off) {
+            if (o.base == frame && o.off == off && o.rec) {
               o.rec = v.rec; // the user's type wins
               if (!v.var.empty())
                 o.var = v.var;
@@ -2499,6 +2508,22 @@ unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db, llvm::StringRef 
       if (!so)
         continue;
       for (const Obj &o : objs) {
+        // A declared scalar: its address only, by name; what it holds is
+        // the printer's (kraftwerk.scalar: the type and size).
+        if (!o.rec) {
+          if (o.base != so->first || so->second != o.off)
+            continue;
+          i.setName(o.var);
+          i.setMetadata("kraftwerk.struct",
+                        llvm::MDNode::get(m.getContext(), {llvm::MDString::get(m.getContext(), "")}));
+          i.setMetadata("kraftwerk.scalar",
+                        llvm::MDNode::get(m.getContext(),
+                                          {llvm::MDString::get(m.getContext(), o.type),
+                                           llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                                               llvm::Type::getInt64Ty(m.getContext()), o.size))}));
+          ++named;
+          break;
+        }
         if (o.base != so->first || so->second < o.off ||
             so->second >= o.off + int64_t(o.rec->size))
           continue;
@@ -4090,6 +4115,9 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                       : image.arch() == BinaryImage::Arch::X86_32 ? 4 : 0;
       nameStructArgs(*optMod, PrototypeDB::forImage(image), name, req.addr,
                      int64_t(0x10000 - 64 - push));
+      // The printer names slots local_N from the same point.
+      if (llvm::Function *cf = optMod->getFunction(name))
+        cf->addFnAttr("kraftwerk.entry_sp", std::to_string(0x10000 - 64 - push));
     }
     // Pseudo C of the C view (printer from remill-ir2c), before printLLVM
     // strips the debug lines that give its lines their addresses.
@@ -4117,7 +4145,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                                   firsts, &PrototypeDB::forImage(image),
                                   [&image](uint64_t addr, unsigned unit) {
                                     return argnotes::cString(image, addr, unit);
-                                  });
+                                  },
+                                  req.addr);
         // Win32 decorations are not C names: _f@8 (stdcall), @f@12
         // (fastcall) print as f.
         if (llvm::StringRef n = name;

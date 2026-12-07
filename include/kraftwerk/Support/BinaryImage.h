@@ -229,6 +229,9 @@ public:
   /// Re-parses the PE x64 exception directory (.pdata) from current memory
   /// (useful after a loader stub unpacks .pdata).
   void addExceptionTableFunctions();
+  /// PE x64: the address of the UNWIND_INFO of the .pdata entry that
+  /// starts at `func`, if there is one.
+  std::optional<uint64_t> unwindInfoFor(uint64_t func) const;
 
 private:
   Arch archKind = Arch::Unknown;

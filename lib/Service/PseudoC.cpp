@@ -192,6 +192,7 @@ class Printer {
   std::vector<std::string> param_types; // Kraftwerk: prototype spellings
   std::vector<std::string> param_first_fields;
   const kraftwerk::service::PrototypeDB *types = nullptr; // Kraftwerk: platform types
+  uint64_t entry_addr = 0; // Kraftwerk: the function's address (its applied locals)
   kraftwerk::service::StringReader read_string;
   bool uses_null = false;
   // Kraftwerk: induction variables of loops (header -> IV), detected before
@@ -1028,12 +1029,22 @@ class Printer {
       return {*f, kPrimary};
     if (auto f = StructName(ptr); f && !FirstField(ptr).empty())
       return {*f + "." + FirstField(ptr), kPrimary};  // offset 0: the first field
+    // Kraftwerk: a declared scalar on the stack, accessed as a whole.
+    if (auto sc = Scalar(ptr); sc && sc->second == DL.getTypeStoreSize(t).getFixedValue())
+      return {*StructName(ptr), kPrimary};
     if (auto *a = llvm::dyn_cast<llvm::Argument>(ptr);
         a && a->getArgNo() < param_first_fields.size() && !param_first_fields[a->getArgNo()].empty())
       return {names[a] + "->" + param_first_fields[a->getArgNo()], kPrimary};
     // Kraftwerk: a slot of the own stack that is a local.
     if (const Local *l = LocalAt(ptr); l && l->type == t)
       return {l->name, kPrimary};
+    // Kraftwerk: a global declared with a type (apply_type, debug info),
+    // accessed as a whole: its name (or the address as that type).
+    if (const auto *v = AppliedGlobal(ptr, t)) {
+      if (!v->var.empty())
+        return {v->var, kPrimary};
+      return {"*(" + v->type + " *)" + Paren(Address(ptr), kUnary), kUnary};
+    }
     // Kraftwerk: a global accessed as its own type is just its name.
     if (auto *g = llvm::dyn_cast<llvm::GlobalVariable>(ptr);
         g && g->getValueType() == t && !StructName(g))
@@ -1062,6 +1073,19 @@ class Printer {
       if (auto *s = llvm::dyn_cast<llvm::MDString>(md->getOperand(0)))
         return s->getString().str();
     return "";
+  }
+  // Kraftwerk: a declared scalar stack variable (kraftwerk.scalar on its
+  // address): its type and size.
+  static std::optional<std::pair<std::string, uint64_t>> Scalar(const llvm::Value *v) {
+    auto *i = llvm::dyn_cast<llvm::Instruction>(v);
+    const llvm::MDNode *md = i ? i->getMetadata("kraftwerk.scalar") : nullptr;
+    if (!md || md->getNumOperands() != 2 || !v->hasName())
+      return std::nullopt;
+    auto *t = llvm::dyn_cast<llvm::MDString>(md->getOperand(0));
+    auto *k = llvm::mdconst::dyn_extract<llvm::ConstantInt>(md->getOperand(1));
+    if (!t || !k)
+      return std::nullopt;
+    return std::make_pair(t->getString().str(), k->getZExtValue());
   }
   static bool IsField(const std::string &n) {
     return n.find('.') != std::string::npos || n.find("->") != std::string::npos;
@@ -1387,6 +1411,9 @@ class Printer {
       return;
     uint64_t size = DL.getTypeAllocSize(stack_base->getAllocatedType()).getFixedValue();
     entry_rsp = int64_t(size) - 72;  // the C view's own stack (addCWrapper)
+    // Kraftwerk: as LiftPipeline put it (the return address pushed or not).
+    if (llvm::Attribute a = F.getFnAttribute("kraftwerk.entry_sp"); a.isStringAttribute())
+      llvm::StringRef(a.getValueAsString()).getAsInteger(10, entry_rsp);
     // Escapes: any use of a stack address but as the address of a load or
     // store makes what lies at and above it reachable from outside.
     int64_t floor = INT64_MAX;
@@ -1560,6 +1587,35 @@ class Printer {
       }
   }
   void InferTypes();
+  void ApplyDeclaredLocals();
+  // Kraftwerk: globals the user (or debug info) declared with a type that
+  // is not a record (records are objects of LiftPipeline's): by address.
+  std::map<uint64_t, kraftwerk::service::PrototypeDB::AppliedVar> applied_globals;
+  bool applied_globals_built = false;
+  const kraftwerk::service::PrototypeDB::AppliedVar *AppliedGlobal(const llvm::Value *ptr, llvm::Type *t) {
+    if (!types)
+      return nullptr;
+    if (!applied_globals_built) {
+      applied_globals_built = true;
+      for (auto &v : types->appliedGlobals())
+        if (!v.rec)
+          applied_globals[v.addr] = v;
+    }
+    if (applied_globals.empty())
+      return nullptr;
+    const llvm::Value *x = nullptr;
+    if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr); ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+      x = ce->getOperand(0);
+    else if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(ptr))
+      x = ip->getOperand(0);
+    auto *k = llvm::dyn_cast_or_null<llvm::ConstantInt>(x);
+    if (!k)
+      return nullptr;
+    auto it = applied_globals.find(k->getZExtValue());
+    if (it == applied_globals.end() || it->second.size != DL.getTypeStoreSize(t).getFixedValue())
+      return nullptr;
+    return &it->second;
+  }
   std::string VarType(const llvm::Value *v) const {
     auto it = var_types.find(v);
     return it != var_types.end() ? it->second : CType(v->getType());
@@ -1825,6 +1881,7 @@ Expr Printer::Vector(const llvm::Instruction *i) {
   return Unsupported(i);
 }
 
+
 Expr Printer::FCompare(const llvm::FCmpInst *c) {
   const Expr a = Value(c->getOperand(0)), b = Value(c->getOperand(1));
   auto call = [&](const char *fn) { return Expr{std::string(fn) + "(" + a.s + ", " + b.s + ")", kPrimary}; };
@@ -2085,6 +2142,36 @@ void Printer::InferTypes() {
           taken.insert(l.name);
         }
       }
+  }
+}
+
+// Kraftwerk: stack variables declared with a type that is not a record
+// (apply_type on a local_N, debug info): the slot of that size takes the
+// type and the name. Offsets are from the entry stack pointer, as local_N.
+void Printer::ApplyDeclaredLocals() {
+  if (!types || !entry_addr || !stack_base)
+    return;
+  for (const auto &v : types->appliedLocals(entry_addr)) {
+    if (v.rec || v.type.empty())
+      continue;
+    auto it = locals.find(entry_rsp + v.offset);
+    if (it == locals.end())
+      continue;
+    Local &l = it->second;
+    if (l.mixed || l.size != v.size || !(l.type->isIntegerTy() || l.type->isPointerTy() || l.type->isFloatingPointTy()))
+      continue;
+    // A name or a pointer to one (no array or function declarators).
+    bool ident = std::isalpha((unsigned char)v.type[0]) || v.type[0] == '_';
+    for (char ch : v.type)
+      ident = ident && (std::isalnum((unsigned char)ch) || ch == '_' || ch == ' ' || ch == '*');
+    if (!ident)
+      continue;
+    local_types[&l] = v.type;
+    if (!v.var.empty() && v.var != l.name && !taken.count(v.var)) {
+      taken.erase(l.name);
+      l.name = v.var;
+      taken.insert(l.name);
+    }
   }
 }
 
@@ -2979,6 +3066,7 @@ std::string Printer::Print() {
     }
   }
   InferTypes();
+  ApplyDeclaredLocals();
   Coalesce();
   FoldArrayAddresses();
   // every printed value's name, up front: an edge may assign a phi of a later
@@ -3939,6 +4027,12 @@ std::string Printer::Print() {
         // Its record and, on the own stack, the slot name (local_68: the
         // offset apply_type takes, -68).
         std::string type;
+        if (auto sc = Scalar(&i)) {
+          // A slot the printer made a local declares it there already.
+          if (const Local *l = LocalAt(&i); l && l->name == *n)
+            continue;
+          type = sc->first;
+        }
         if (const llvm::MDNode *md = i.getMetadata("kraftwerk.record"))
           if (auto *r = md->getNumOperands() ? llvm::dyn_cast<llvm::MDString>(md->getOperand(0)) : nullptr) {
             // A typedef by its name, a tag as "struct X".
@@ -3953,7 +4047,7 @@ std::string Printer::Print() {
               k && llvm::isa<llvm::AllocaInst>(g->getPointerOperand()) && entry_rsp > k->getSExtValue())
             slot = " (local_" + llvm::utohexstr(uint64_t(entry_rsp - k->getSExtValue()), true) + ")";
         if (!type.empty())  // declared, where it lives as a comment
-          out << "    " << type << " " << *n << ";  // at " << Compute(&i).s << slot << "\n";
+          out << "    " << Decl(type, *n) << ";  // at " << Compute(&i).s << slot << "\n";
         else
           out << "    // " << *n << ": at " << Compute(&i).s << slot << "\n";
       }
@@ -3988,7 +4082,7 @@ std::string Arg(int argc, char **argv, const char *flag) {
 kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     llvm::Function &f, uint64_t base, const std::vector<std::string> &paramTypes,
     const std::string &retType, const std::vector<std::string> &paramFirstFields,
-    const PrototypeDB *types, const StringReader &readString) {
+    const PrototypeDB *types, const StringReader &readString, uint64_t entry) {
   std::set<const llvm::BasicBlock *> disabled;
   std::string text;
   unsigned unsupported = 0;
@@ -3999,6 +4093,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     p.ret_type = retType;
     p.param_first_fields = paramFirstFields;
     p.types = types;
+    p.entry_addr = entry;
     p.read_string = readString;
     p.disabled_ivs = disabled;
     if (auto proto = prototypeFromMangledName(f.getName()))
