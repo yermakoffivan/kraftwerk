@@ -149,6 +149,13 @@ public:
   const std::map<uint64_t, uint64_t> &pltAliasMap() const {
     return pltAliases;
   }
+  /// The function a PLT entry's GOT slot holds (see pltAliasMap).
+  std::optional<uint64_t> pltSlotTarget(uint64_t slot) const {
+    auto it = pltSlots.find(slot);
+    if (it == pltSlots.end())
+      return std::nullopt;
+    return it->second;
+  }
   /// Thunk address -> import ("dll!name").
   const std::map<uint64_t, std::string> &importThunks() const {
     return thunks;
@@ -256,6 +263,8 @@ private:
   std::vector<uint64_t> funcs;
   std::map<uint64_t, std::string> imports; // pointer slot -> name
   std::map<uint64_t, std::string> thunks;  // jmp [slot] -> import name
+  void addPltAlias(uint64_t entry, uint64_t target, uint64_t slot);
+  std::map<uint64_t, uint64_t> pltSlots;  // GOT slot -> the function it holds
   std::map<uint64_t, uint64_t> pltAliases; // PLT entry -> local function
   std::map<uint32_t, std::array<uint32_t, 4>> cpuidMap;
   unsigned addImportThunksA64();

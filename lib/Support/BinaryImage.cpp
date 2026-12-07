@@ -953,7 +953,7 @@ unsigned BinaryImage::addImportThunks() {
     for (unsigned k = 0; k < n; ++k)
       target |= uint64_t(v[k]) << (8 * k);
     if (target && target != a && isExecutable(target))
-      pltAliases[a] = target;
+      addPltAlias(a, target, slot);
   };
   // The import a thunk at `a` jumps through: [48] FF 25 disp32 (x86-64:
   // rip-relative; i386: absolute), i386 PIC FF A3 disp32 ([ebx + disp]).
@@ -1022,6 +1022,14 @@ unsigned BinaryImage::addImportThunks() {
     ++added;
   }
   return added;
+}
+
+void BinaryImage::addPltAlias(uint64_t entry, uint64_t target, uint64_t slot) {
+  pltAliases[entry] = target;
+  pltSlots[slot] = target;
+  // A function start: a jump to it is a tail call (followed by the alias).
+  if (!std::binary_search(funcs.begin(), funcs.end(), entry))
+    funcs.insert(std::upper_bound(funcs.begin(), funcs.end(), entry), entry);
 }
 
 void BinaryImage::addExternalThunk(uint64_t a, std::string imp) {
@@ -1111,7 +1119,7 @@ unsigned BinaryImage::addImportThunksA64() {
           for (unsigned k = 0; k < 8; ++k)
             target |= uint64_t(v[k]) << (8 * k);
           if (target && target != entryAddr && isExecutable(target))
-            pltAliases[entryAddr] = target;
+            addPltAlias(entryAddr, target, slot);
         }
         continue;
       }
@@ -1157,7 +1165,7 @@ unsigned BinaryImage::addImportThunksARM() {
                              uint32_t(v[2]) << 16 | uint32_t(v[3]) << 24) &
                             ~1u;
           if (target && isExecutable(target))
-            pltAliases[a] = target;
+            addPltAlias(a, target, slot);
         }
         continue;
       }

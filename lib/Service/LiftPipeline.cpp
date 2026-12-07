@@ -45,6 +45,7 @@
 #include "mlir/Transforms/Passes.h"
 
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
@@ -2114,6 +2115,23 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
         ex && ex->getFunctionType() != fty && !overloadName.empty())
       sym = overloadName.str();
     llvm::FunctionCallee callee = m.getOrInsertFunction(sym, fty);
+    // A prototype not from the platform headers (a C++ mangling, ...): kept
+    // on the declaration in the type library's form, for the pseudo C's
+    // types ({"ret": T, "params": [{"name", "type"}]}).
+    if (auto *cf = llvm::dyn_cast<llvm::Function>(callee.getCallee());
+        cf && !llvm::StringRef(proto.source).ends_with("headers") &&
+        !cf->hasFnAttribute("kraftwerk.proto")) {
+      llvm::json::Array ps;
+      for (const auto &[pn, pt] : proto.params)
+        ps.push_back(llvm::json::Object{{"name", pn}, {"type", pt.spelling}});
+      llvm::json::Object o{{"params", std::move(ps)}};
+      if (!proto.retUnknown && !proto.ret.spelling.empty())
+        o["ret"] = proto.ret.spelling;
+      std::string text;
+      llvm::raw_string_ostream os(text);
+      os << llvm::json::Value(std::move(o));
+      cf->addFnAttr("kraftwerk.proto", os.str());
+    }
     nc = b.CreateCall(fty, callee.getCallee(), args,
                       retTy->isVoidTy() ? "" : "ret");
   }
@@ -2642,12 +2660,24 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
                   ? llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))
                   : nullptr;
     auto imp = k ? image.importAt(k->getZExtValue()) : std::nullopt;
+    // A PLT entry's slot holding one of the image's own functions (the
+    // stub, inlined after a tail jump): that function under its symbol.
+    std::optional<uint64_t> ownFn;
+    if (!imp && k)
+      if (auto t = image.pltSlotTarget(k->getZExtValue()))
+        if (auto sym = image.symbolAt(*t)) {
+          imp = *sym;
+          ownFn = *t;
+        }
     if (!imp)
       continue;
     llvm::Instruction *unreachable = c->getNextNode();
     llvm::Function *f = c->getFunction();
     llvm::CallInst *nc = nullptr;
-    if (auto proto = PrototypeDB::forImage(image).function(*imp)) {
+    if (ownFn) {
+      if (auto own = conv != x86::Convention::None ? ownPrototype(image, *ownFn, conv) : std::nullopt)
+        nc = typedImportCall(c, *own, conv, own->name.empty() ? *imp : own->name, nullptr, *imp);
+    } else if (auto proto = PrototypeDB::forImage(image).function(*imp)) {
       std::string targetImp = *imp;
       std::string shortName = llvm::StringRef(*imp).rsplit('!').second.str();
       if (shortName.empty())

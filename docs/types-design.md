@@ -276,7 +276,18 @@ of `sub_15e0(...)` with every argument register; `test/Service/
 plt-alias.test`). Prototypes from C++ manglings take the platform's sizes
 from the library (pointers, references, `int`, `long`): the Itanium path
 made every integer 8 bytes and both assumed LP64, which read i386 stack
-arguments wrong. Stored lifts: lift-format 3.
+arguments wrong. Stored lifts: lift-format 3. PLT entries of aliases are
+function starts (a jump to one is a tail call); a tail jump lifted through
+the stub (`jmp [slot]` of an alias slot, `BinaryImage::pltSlotTarget`)
+becomes the typed call of the function, like a jump through an import
+slot.
+
+Own functions' prototypes as evidence: a typed call whose prototype does
+not come from the platform headers (C++ manglings) keeps it on the callee's
+declaration (`kraftwerk.proto` attribute, the library's function form);
+the printer's `LibFunc` falls back to it, so values passed to or returned
+from such calls take the types the library can lay out (`long t1 = ...;
+use(t1, ret)`).
 
 Self-contained pseudo C (`makeSelfContained`, `lib/Service/SelfContainedC.cpp`;
 the `lift` tool's `self_contained`, `POST /api/pseudo/self-contained`,

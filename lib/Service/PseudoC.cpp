@@ -1007,8 +1007,23 @@ class Printer {
     const llvm::json::Object *e = lib->entry(kraftwerk::service::TypeLibrary::Func, plain);
     if (!e && (plain.starts_with("_") || plain.starts_with("@")) && plain.contains('@'))
       e = lib->entry(kraftwerk::service::TypeLibrary::Func, plain.drop_front(1).split('@').first);
+    // The binary's own function with a prototype of its own (a C++
+    // mangling): the lift keeps it on the declaration.
+    if (!e && f->hasFnAttribute("kraftwerk.proto")) {
+      auto it = own_protos.find(f);
+      if (it == own_protos.end()) {
+        auto v = llvm::json::parse(f->getFnAttribute("kraftwerk.proto").getValueAsString());
+        if (!v) {
+          llvm::consumeError(v.takeError());
+          return nullptr;
+        }
+        it = own_protos.emplace(f, std::move(*v)).first;
+      }
+      e = it->second.getAsObject();
+    }
     return e;
   }
+  mutable std::map<const llvm::Function *, llvm::json::Value> own_protos;
   // Kraftwerk: a constant stored to a struct field (kraftwerk.field
   // metadata: record, field) whose record gives the field a constant set.
   std::optional<std::string> FieldConstant(const llvm::StoreInst *store, const llvm::Value *ptr,

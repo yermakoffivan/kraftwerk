@@ -10,3 +10,9 @@
 # CHECK: = checksum(
 # CHECK: = scale(
 # CHECK-NOT: sub_
+# CHECK-NOT: jump_indirect
+# RUN: kraftwerk-server %t64.so --tool=lift --tool-args='{"addr":"tail","view":"c"}' | FileCheck %s --check-prefix=TAIL
+# TAIL: long t1 =
+# TAIL: long ret = scale(t1, 3);
+# TAIL: use(t1, ret);
+# TAIL-NOT: jump_indirect
