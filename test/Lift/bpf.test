@@ -1,0 +1,67 @@
+# eBPF lifting (RFC 9669 v1-v4, ALU32/64, safe div/mod, atomics, branches,
+# stack promotion under the eBPF 512-byte r10 frame, and raw --hex bytecode).
+# REQUIRES: bpf-cross
+# RUN: %clang-bpf-v4 %S/../Inputs/bpf/ebpf.c -o %t.o
+
+# Function discovery in relocatable ET_REL ELF across .text and xdp sections.
+# RUN: kraftwerk-lift %t.o --list-functions | FileCheck %s --check-prefix=FUNCS
+# FUNCS-DAG: mix_hash
+# FUNCS-DAG: alu32_zext
+# FUNCS-DAG: v4_signed_bswap
+# FUNCS-DAG: atomics_ops
+# FUNCS-DAG: branch_mix
+# FUNCS-DAG: xdp_counter
+
+# 64-bit hash with safe unsigned division (div-by-zero yields 0).
+# RUN: kraftwerk-lift %t.o --func=mix_hash --abi=ebpf --emit=llvm | FileCheck %s --check-prefix=MIX
+# MIX: define { i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i1 } @mix_hash(
+# MIX: xor i64 %1, -7046029254386353131
+# MIX: mul i64 %2, -4658895280553007687
+# MIX: lshr i64 {{.*}}, 30
+# MIX: udiv i64
+
+# 32-bit ALU zero-extends into 64-bit register.
+# RUN: kraftwerk-lift %t.o --func=alu32_zext --abi=ebpf --emit=llvm | FileCheck %s --check-prefix=ALU32
+# ALU32: define {{.*}} @alu32_zext(
+# ALU32: add i32
+# ALU32: lshr i32
+# ALU32: zext i32 {{.*}} to i64
+
+# v4 signed division, sign-extending load, and bswap64.
+# RUN: kraftwerk-lift %t.o --func=v4_signed_bswap --abi=ebpf --emit=llvm | FileCheck %s --check-prefix=V4
+# V4: define {{.*}} @v4_signed_bswap(
+# V4: sext i16 {{.*}} to i64
+# V4: sdiv i64
+# V4: call i64 @llvm.bswap.i64
+
+# Atomics (fetch-add, xchg, cmpxchg) lower to read-modify-write + conditional store.
+# RUN: kraftwerk-lift %t.o --func=atomics_ops --abi=ebpf --emit=llvm | FileCheck %s --check-prefix=ATOM
+# ATOM: define {{.*}} @atomics_ops(
+# ATOM: load i64, ptr
+# ATOM: add i64
+# ATOM: store i64
+# ATOM: icmp eq i64
+# ATOM: select i1
+
+# Non-escaping [r10 - 8] stack local is promoted completely into SSA under the 512-byte eBPF frame.
+# RUN: kraftwerk-lift %t.o --func=stack_local --abi=ebpf --emit=llvm | FileCheck %s --check-prefix=STACK
+# STACK: define {{.*}} @stack_local(
+# STACK-NOT: load
+# STACK-NOT: store
+# STACK: add i64 %1, 7
+# STACK: xor i64 {{.*}}, %2
+
+# Arithmetic shift right + jset branch (b & 0x10).
+# RUN: kraftwerk-lift %t.o --func=branch_mix --abi=ebpf --emit=llvm | FileCheck %s --check-prefix=BR
+# BR: define {{.*}} @branch_mix(
+# BR: ashr i64 %1, 63
+# BR: and i64 %2, 16
+# BR: icmp eq i64
+
+# Raw --hex eBPF bytecode: div64 r0, r2; exit (safe div-by-zero -> 0).
+# RUN: kraftwerk-lift --arch=bpf --hex="bf 10 00 00 00 00 00 00  3f 20 00 00 00 00 00 00  95 00 00 00 00 00 00 00" --abi=ebpf --emit=llvm | FileCheck %s --check-prefix=HEX
+# HEX: define {{.*}} @sub_1000(
+# HEX: icmp eq i64 %2, 0
+# HEX: select i1 {{.*}}, i64 1, i64 %2
+# HEX: udiv i64 %1,
+# HEX: select i1 {{.*}}, i64 0, i64

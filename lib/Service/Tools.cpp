@@ -397,7 +397,7 @@ std::vector<Tool> makeTools() {
                "callers cannot rely on it (and why).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp"}}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf"}}}}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
@@ -429,7 +429,7 @@ std::vector<Tool> makeTools() {
                "and lifts use exact call arguments. Can take a while on big "
                "binaries.",
                schema({{"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp"}}}}}),
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf"}}}}}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string abi = defaultAbi(ctx, a);
                  auto conv = common::parseConvention(abi.empty() ? "win64" : abi);
@@ -800,7 +800,7 @@ std::vector<Tool> makeTools() {
                                              {"enum", json::Array{"llvm_o2", "llvm", "mach", "asm", "c"}},
                                              {"description", "c: pseudo C of the C view (needs an abi)"}}},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "none"}}}},
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
                        {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions")},
                        {"devirtualize", prop("boolean", "evaluate the function through an interpreter it runs over constant bytecode (VM devirtualization; the trace shows as vm.insn in the mach view)")},
@@ -823,7 +823,7 @@ std::vector<Tool> makeTools() {
                "lifted), jumps to imports, errors, resolution statistics.",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "none"}}}},
                        {"resolve", prop("boolean", "default true")}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {

@@ -104,6 +104,23 @@ const ArchInfo kA64 = {Arch::AArch64,
                        a64l::kFlag0,
                        a64l::kFlags};
 
+// eBPF: r0-r10 (r10 is the read-only 512-byte frame pointer), no flags, memory.
+namespace bpfl {
+constexpr unsigned kGPRs = 11, kSp = 10, kMem = kGPRs;
+} // namespace bpfl
+
+const ArchInfo kBpf = {Arch::BPF,
+                       "bpf",
+                       bpfl::kMem + 1,
+                       bpfl::kMem,
+                       bpfl::kSp,
+                       /*linkReg=*/std::nullopt,
+                       /*callPushBytes=*/0,
+                       bpfl::kGPRs,
+                       /*flagIdx0=*/bpfl::kMem,
+                       /*numFlags=*/0,
+                       /*pointerBytes=*/8};
+
 } // namespace
 
 const ArchInfo &common::archInfo(Arch a) {
@@ -111,6 +128,7 @@ const ArchInfo &common::archInfo(Arch a) {
   case Arch::AArch64: return kA64;
   case Arch::X86_32: return kX86_32;
   case Arch::ARM: return kArm;
+  case Arch::BPF: return kBpf;
   case Arch::X86_64: break;
   }
   return kX86;
@@ -165,6 +183,8 @@ std::string ArchInfo::valueName(unsigned i) const {
       return "d" + std::to_string(i - kD0);
     return "tpidruro";
   }
+  if (arch == Arch::BPF)
+    return "r" + std::to_string(i);
   using namespace a64l;
   if (i < kX)
     return "x" + std::to_string(i);
@@ -220,5 +240,7 @@ std::optional<Arch> common::parseArch(StringRef name) {
     return Arch::X86_32;
   if (name == "arm" || name == "armv7" || name == "thumb")
     return Arch::ARM;
+  if (name == "bpf" || name == "ebpf" || name == "bpfel" || name == "bpfeb")
+    return Arch::BPF;
   return std::nullopt;
 }

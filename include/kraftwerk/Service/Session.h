@@ -64,13 +64,15 @@ public:
     auto img = image();
     return img && img->arch() == BinaryImage::Arch::X86_32;
   }
-  /// The binary's calling convention: AAPCS64 for AArch64, cdecl for i386,
-  /// Win64 for PE, SysV otherwise; and its name.
+  /// The binary's calling convention: AAPCS64 for AArch64, EBPF for eBPF,
+  /// cdecl for i386, Win64 for PE, SysV otherwise; and its name.
   x86::Convention defaultConvention() const {
     auto img = image();
     if (img && img->arch() == BinaryImage::Arch::ARM)
       return img->armHardFloat() ? x86::Convention::AAPCSVFP
                                  : x86::Convention::AAPCS;
+    if (img && img->arch() == BinaryImage::Arch::BPF)
+      return x86::Convention::EBPF;
     return isAArch64() ? x86::Convention::AAPCS64
            : isX86_32() ? x86::Convention::Cdecl
            : pe         ? x86::Convention::Win64
@@ -80,6 +82,8 @@ public:
     auto img = image();
     if (img && img->arch() == BinaryImage::Arch::ARM)
       return img->armHardFloat() ? "aapcs-vfp" : "aapcs";
+    if (img && img->arch() == BinaryImage::Arch::BPF)
+      return "ebpf";
     return isAArch64() ? "aapcs64" : isX86_32() ? "cdecl" : pe ? "win64" : "sysv";
   }
   /// The current image; copies of the pointer stay valid when the loader

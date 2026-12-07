@@ -47,6 +47,7 @@ add_mlir_library(KraftwerkService
   KraftwerkX86
   KraftwerkVM
   KraftwerkAArch64
+  KraftwerkBPF
   ${KRAFTWERK_ARM_LIB}
   KraftwerkDalvik
   KraftwerkJIRToC

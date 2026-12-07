@@ -16,7 +16,7 @@ type Row =
   | { t: 'blank' };
 
 const TOKEN = /(\[|\]|\+|-|\*|,|:|\s+|0x[0-9a-fA-F]+|\b(?:byte|word|dword|qword|tbyte|xmmword|ymmword|zmmword|ptr|far|near)\b|\b[a-z][a-z0-9]*\b|[^\s[\]+\-*,:]+)/gi;
-const REGS = /^(?:[re]?(?:ax|bx|cx|dx|si|di|sp|bp|ip)|[abcd][lh]|(?:si|di|sp|bp)l|r(?:[89]|1[0-5])[dwb]?|[xyz]mm\d+|k[0-7]|[c-gs]s|cr\d|dr\d|st\d?|mm\d)$/i;
+const REGS = /^(?:[re]?(?:ax|bx|cx|dx|si|di|sp|bp|ip)|[abcd][lh]|(?:si|di|sp|bp)l|r(?:[89]|1[0-5])[dwb]?|[rw](?:10|[0-9])|[xwv](?:3[01]|[12]?[0-9])|[xyz]mm\d+|k[0-7]|[c-gs]s|cr\d|dr\d|st\d?|mm\d)$/i;
 
 /** A number operand: a link if it points into a mapped section (code opens
  *  in the disassembly view, data in the hex view), else a plain number. */

@@ -20,7 +20,15 @@
 #include <string>
 #include <vector>
 
+namespace kraftwerk::bpf {
+struct BtfInfo;
+}
+
 namespace kraftwerk::service {
+
+/// Registers function prototypes and struct layouts parsed from an eBPF `.BTF`
+/// section so lifted code gets typed parameters and struct field accesses.
+void registerBtfTypes(const bpf::BtfInfo &btf);
 
 /// A C type as the calling convention sees it.
 struct CType {

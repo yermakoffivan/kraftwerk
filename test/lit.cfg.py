@@ -125,6 +125,26 @@ if can_cross_aarch64():
          "-fno-stack-protector -nostdlib -static -fuse-ld=lld -Wl,-e,0 "
          "-fno-asynchronous-unwind-tables"))
 
+# eBPF test programs: clang compiles them directly to ET_REL ELF objects.
+def can_cross_bpf():
+    import subprocess, tempfile
+    if not shutil.which("clang"):
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "t.c")
+        with open(src, "w") as f:
+            f.write("unsigned long f(unsigned long x){return x+1;}\n")
+        r = subprocess.run(["clang", "--target=bpf", "-O2", "-c",
+                            src, "-o", os.path.join(d, "t.o")],
+                           capture_output=True)
+        return r.returncode == 0
+
+if can_cross_bpf():
+    config.available_features.add("bpf-cross")
+    config.substitutions.append(("%clang-bpf-v4", "clang --target=bpf -mcpu=v4 -O2 -g -c"))
+    config.substitutions.append(("%clang-bpfeb", "clang --target=bpfeb -mcpu=v4 -O2 -g -c"))
+    config.substitutions.append(("%clang-bpf", "clang --target=bpf -mcpu=v3 -O2 -g -c"))
+
 # Android NDK (Bionic, dynamic executables with PLT stubs).
 ndk_clangs = sorted(glob.glob(os.path.join(os.environ.get("HOME", ""), "Android", "Sdk", "ndk", "*", "toolchains", "llvm", "prebuilt", "linux-x86_64", "bin", "aarch64-linux-android3[0-9]-clang")))
 if ndk_clangs:

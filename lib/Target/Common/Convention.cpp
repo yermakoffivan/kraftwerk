@@ -20,6 +20,8 @@ std::optional<Convention> common::parseConvention(llvm::StringRef s) {
     return Convention::AAPCS;
   if (s == "aapcs-vfp" || s == "aapcshf")
     return Convention::AAPCSVFP;
+  if (s == "ebpf" || s == "bpf")
+    return Convention::EBPF;
   return std::nullopt;
 }
 
@@ -32,6 +34,7 @@ llvm::StringRef common::conventionName(Convention c) {
   case Convention::Cdecl: return "cdecl";
   case Convention::AAPCS: return "aapcs";
   case Convention::AAPCSVFP: return "aapcs-vfp";
+  case Convention::EBPF: return "ebpf";
   }
   return "none";
 }
@@ -45,6 +48,7 @@ std::optional<Arch> common::conventionArch(Convention c) {
   case Convention::Cdecl: return Arch::X86_32;
   case Convention::AAPCS:
   case Convention::AAPCSVFP: return Arch::ARM;
+  case Convention::EBPF: return Arch::BPF;
   }
   return std::nullopt;
 }
@@ -186,6 +190,24 @@ void initA64(ConventionInfo &info, Convention c) {
   }
 }
 
+void initBpf(ConventionInfo &info, Convention c) {
+  info.calleeSaved.set(10); // r10 (frame pointer)
+  info.calleeSaved.set(info.arch->memIdx);
+  if (c != Convention::EBPF)
+    return;
+  for (unsigned r = 6; r <= 9; ++r)
+    info.calleeSaved.set(r);
+  for (unsigned r = 1; r <= 5; ++r) {
+    info.arguments.set(r);
+    info.intArgs.push_back(r);
+  }
+  info.returned.set(0);
+  info.intRets.push_back(0);
+  // eBPF places all local stack variables at [r10 - 512 .. r10) without
+  // adjusting r10; model the 512-byte frame like a red zone for PromoteStack.
+  info.redZone = 512;
+}
+
 } // namespace
 
 ConventionInfo common::conventionInfo(Convention c, Arch arch) {
@@ -203,6 +225,8 @@ ConventionInfo common::conventionInfo(Convention c, Arch arch) {
     initX86(info, c);
   else if (arch == Arch::ARM)
     initArm(info, c);
+  else if (arch == Arch::BPF)
+    initBpf(info, c);
   else
     initA64(info, c);
   return info;

@@ -24,6 +24,7 @@
 #include "kraftwerk/Target/X86/Resolve.h"
 #include "kraftwerk/Target/X86/ImageMemory.h"
 #include "kraftwerk/Target/AArch64/Lifter.h"
+#include "kraftwerk/Target/BPF/Lifter.h"
 #ifdef KRAFTWERK_HAVE_ARM
 #include "kraftwerk/Target/ARM/Lifter.h"
 #endif
@@ -2161,6 +2162,7 @@ static common::Convention defaultConvForArch(common::Arch a) {
   case common::Arch::X86_32: return common::Convention::Cdecl;
   case common::Arch::AArch64: return common::Convention::AAPCS64;
   case common::Arch::ARM: return common::Convention::AAPCS;
+  case common::Arch::BPF: return common::Convention::EBPF;
   }
   return common::Convention::SysV;
 }
@@ -3384,6 +3386,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftForImage(ModuleOp module,
                                                      const LiftOptions &opts) {
   if (image.arch() == BinaryImage::Arch::AArch64)
     return a64::liftFunction(module, image, entry, name, opts);
+  if (image.arch() == BinaryImage::Arch::BPF)
+    return bpf::liftFunction(module, image, entry, name, opts);
 #ifdef KRAFTWERK_HAVE_ARM
   if (image.arch() == BinaryImage::Arch::ARM)
     return arm::liftFunction(module, image, entry, name, opts);

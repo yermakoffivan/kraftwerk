@@ -217,6 +217,8 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   case Triple::x86: img.archKind = Arch::X86_32; break;
   case Triple::arm:
   case Triple::thumb: img.archKind = Arch::ARM; break;
+  case Triple::bpfel: img.archKind = Arch::BPF; img.bpfBigEndian = false; break;
+  case Triple::bpfeb: img.archKind = Arch::BPF; img.bpfBigEndian = true; break;
   default: img.archKind = Arch::Unknown; break;
   }
   img.peFormat = isa<COFFObjectFile>(obj);
@@ -227,26 +229,56 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     if (auto *elf = dyn_cast<ELFObjectFileBase>(obj))
       img.hardFloat = elf->getPlatformFlags() & ELF::EF_ARM_ABI_FLOAT_HARD;
 
+  // eBPF object files are usually relocatable ELFs (ET_REL) whose sections all
+  // have sh_addr == 0. Assign non-overlapping page-aligned synthetic virtual
+  // addresses so disassembly, xrefs, lifting, and data folding work uniformly.
+  bool bpfReloc = false;
+  std::map<uint64_t, uint64_t> bpfSecBase;
+  uint64_t bpfNextVA = 0x10000;
+  if (img.archKind == Arch::BPF && obj->isRelocatableObject())
+    bpfReloc = true;
+
   // Sections give precise contents and are present in all three formats.
-  // Only allocated sections with an address are mapped.
+  // Only allocated sections with an address are mapped (plus synthetic VAs for
+  // relocatable eBPF sections).
   for (const SectionRef &sec : obj->sections()) {
+    std::string secName;
+    if (auto name = sec.getName())
+      secName = name->str();
+    else
+      consumeError(name.takeError());
+    if (img.archKind == Arch::BPF &&
+        (secName == ".BTF" || secName == ".BTF.ext")) {
+      if (auto contents = sec.getContents()) {
+        auto &dst = secName == ".BTF" ? img.btfBytes : img.btfExtBytes;
+        dst.assign(contents->bytes_begin(), contents->bytes_end());
+      } else {
+        consumeError(contents.takeError());
+      }
+    }
     uint64_t mappedSize = sec.getSize();
     if (auto *coff = dyn_cast<COFFObjectFile>(obj))
       if (const coff_section *cs = coff->getCOFFSection(sec))
         mappedSize = std::max<uint64_t>(mappedSize, cs->VirtualSize);
-    if (sec.getAddress() == 0 || mappedSize == 0)
+    if (mappedSize == 0)
       continue;
     if (auto *elf = dyn_cast<ELFObjectFileBase>(obj)) {
       (void)elf;
       if (!(ELFSectionRef(sec).getFlags() & ELF::SHF_ALLOC))
         continue;
     }
+    if (sec.getAddress() == 0 && !bpfReloc)
+      continue;
     Segment seg;
     addSection(seg, sec);
-    if (auto name = sec.getName())
-      seg.name = name->str();
-    else
-      consumeError(name.takeError());
+    if (bpfReloc && sec.getAddress() == 0) {
+      seg.addr = bpfNextVA;
+      bpfSecBase[sec.getIndex()] = seg.addr;
+      bpfNextVA = (bpfNextVA + mappedSize + 0xfff) & ~uint64_t(0xfff);
+      if (seg.bytes.size() < mappedSize)
+        seg.bytes.resize(mappedSize, 0);
+    }
+    seg.name = secName;
     if (isa<ELFObjectFileBase>(obj)) {
       uint64_t flags = ELFSectionRef(sec).getFlags();
       seg.executable = flags & ELF::SHF_EXECINSTR;
@@ -294,16 +326,50 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   std::sort(img.segs.begin(), img.segs.end(),
             [](const Segment &a, const Segment &b) { return a.addr < b.addr; });
 
+  auto symVA = [&](const SymbolRef &sym) -> std::optional<uint64_t> {
+    auto fl = sym.getFlags();
+    if (!fl) {
+      consumeError(fl.takeError());
+      return std::nullopt;
+    }
+    if (*fl & SymbolRef::SF_Undefined)
+      return std::nullopt;
+    auto rawAddr = sym.getAddress();
+    if (!rawAddr) {
+      consumeError(rawAddr.takeError());
+      return std::nullopt;
+    }
+    if (!bpfReloc)
+      return *rawAddr ? std::optional<uint64_t>(*rawAddr) : std::nullopt;
+    auto sec = sym.getSection();
+    if (!sec) {
+      consumeError(sec.takeError());
+      return std::nullopt;
+    }
+    if (*sec == obj->section_end())
+      return std::nullopt;
+    auto it = bpfSecBase.find((*sec)->getIndex());
+    if (it == bpfSecBase.end())
+      return std::nullopt;
+    return it->second + *rawAddr;
+  };
+
   auto addSymbol = [&](const SymbolRef &sym) {
     auto name = sym.getName();
-    auto addr = sym.getAddress();
     auto type = sym.getType();
-    if (!name || !addr || !type || name->empty() || *addr == 0) {
+    if (!name || !type || name->empty()) {
       consumeError(name.takeError());
-      consumeError(addr.takeError());
       consumeError(type.takeError());
       return;
     }
+    if (bpfReloc && isa<ELFObjectFileBase>(obj)) {
+      uint8_t elfTy = ELFSymbolRef(sym).getELFType();
+      if (elfTy == ELF::STT_SECTION || elfTy == ELF::STT_FILE)
+        return;
+    }
+    auto addr = symVA(sym);
+    if (!addr || *addr == 0)
+      return;
     // Arm mapping symbols ($x code, $d data, $a/$t AArch32), maybe with a
     // ".N" suffix: they mark code/data boundaries, they are not names.
     {
@@ -403,9 +469,118 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     }
   }
   if (isa<ELFObjectFileBase>(obj)) {
+    if (img.archKind == Arch::BPF && bpfReloc) {
+      auto readU32 = [&](const uint8_t *p) -> uint32_t {
+        if (img.bpfBigEndian)
+          return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                 (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+               (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+      };
+      auto writeU32 = [&](uint8_t *p, uint32_t v) {
+        if (img.bpfBigEndian) {
+          p[0] = uint8_t(v >> 24);
+          p[1] = uint8_t(v >> 16);
+          p[2] = uint8_t(v >> 8);
+          p[3] = uint8_t(v);
+        } else {
+          p[0] = uint8_t(v);
+          p[1] = uint8_t(v >> 8);
+          p[2] = uint8_t(v >> 16);
+          p[3] = uint8_t(v >> 24);
+        }
+      };
+      // Apply BPF relocations into the synthetically laid-out sections.
+      for (const SectionRef &sec : obj->sections()) {
+        auto targetSec = sec.getRelocatedSection();
+        if (!targetSec) {
+          consumeError(targetSec.takeError());
+          continue;
+        }
+        if (*targetSec == obj->section_end())
+          continue;
+        auto baseIt = bpfSecBase.find((*targetSec)->getIndex());
+        if (baseIt == bpfSecBase.end())
+          continue;
+        uint64_t secVA = baseIt->second;
+        for (const RelocationRef &r : sec.relocations()) {
+          uint64_t type = r.getType();
+          uint64_t siteVA = secVA + r.getOffset();
+          auto sym = r.getSymbol();
+          if (sym == obj->symbol_end())
+            continue;
+          auto targetVA = symVA(*sym);
+          if (!targetVA) {
+            if (auto nm = sym->getName(); nm && !nm->empty())
+              img.bpfExterns[siteVA] = nm->str();
+            else if (!nm)
+              consumeError(nm.takeError());
+            continue;
+          }
+          ArrayRef<uint8_t> old = img.bytesAt(siteVA);
+          if (type == ELF::R_BPF_64_64 && old.size() >= 16) {
+            uint64_t addend = uint64_t(readU32(old.data() + 4)) |
+                              (uint64_t(readU32(old.data() + 12)) << 32);
+            uint64_t val = *targetVA + addend;
+            uint8_t buf[16];
+            std::memcpy(buf, old.data(), 16);
+            writeU32(buf + 4, uint32_t(val));
+            writeU32(buf + 12, uint32_t(val >> 32));
+            img.writeBytes(siteVA, buf);
+          } else if (type == ELF::R_BPF_64_32 && old.size() >= 8) {
+            // Subprogram PC-relative call: origImm encodes (offset/8 - 1)
+            // within the target section (or -1 for a direct FUNC symbol).
+            uint8_t op = old[0];
+            uint8_t regs = old[1];
+            uint8_t srcReg = img.bpfBigEndian ? (regs & 0xf) : ((regs >> 4) & 0xf);
+            if (op == 0x85 && srcReg == 1) {
+              int32_t origImm = int32_t(readU32(old.data() + 4));
+              uint64_t dstVA = uint64_t(int64_t(*targetVA) +
+                                        int64_t(origImm + 1) * 8);
+              int32_t rel = int32_t((int64_t(dstVA) - int64_t(siteVA + 8)) / 8);
+              uint8_t buf[8];
+              std::memcpy(buf, old.data(), 8);
+              writeU32(buf + 4, uint32_t(rel));
+              img.writeBytes(siteVA, buf);
+            }
+          } else if (type == ELF::R_BPF_64_ABS64 && old.size() >= 8) {
+            uint64_t addend = uint64_t(readU32(old.data())) |
+                              (uint64_t(readU32(old.data() + 4)) << 32);
+            uint64_t val = *targetVA + addend;
+            uint8_t buf[8];
+            writeU32(buf, uint32_t(val));
+            writeU32(buf + 4, uint32_t(val >> 32));
+            img.writeBytes(siteVA, buf);
+          } else if (type == ELF::R_BPF_64_ABS32 && old.size() >= 4) {
+            uint32_t val = uint32_t(*targetVA) + readU32(old.data());
+            uint8_t buf[4];
+            writeU32(buf, val);
+            img.writeBytes(siteVA, buf);
+          }
+        }
+      }
+      // Ensure every executable BPF section has at least one function entry.
+      for (const Segment &seg : img.segs) {
+        if (!seg.executable || seg.bytes.empty())
+          continue;
+        bool hasInSeg = false;
+        for (uint64_t f : img.funcs)
+          if (f >= seg.addr && f < seg.addr + seg.bytes.size()) {
+            hasInSeg = true;
+            break;
+          }
+        if (!hasInSeg) {
+          img.funcs.push_back(seg.addr);
+          if (!seg.name.empty() && img.symbols.try_emplace(seg.name, seg.addr).second)
+            img.byAddr.push_back({seg.addr, seg.name});
+        }
+      }
+    }
     // GOT slots written by the dynamic linker (JUMP_SLOT, GLOB_DAT).
     for (const SectionRef &sec : obj->sections())
       for (const RelocationRef &r : sec.relocations()) {
+        if (img.archKind == Arch::BPF)
+          continue;
         uint64_t type = r.getType();
         if (img.archKind == Arch::X86_32 || img.archKind == Arch::ARM) {
           // REL (i386 and ARM): the addend is in the slot. RELATIVE slots
@@ -556,6 +731,8 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       img.entry = *start;
     else
       consumeError(start.takeError());
+    if (img.archKind == Arch::BPF && img.entry == 0 && !img.funcs.empty())
+      img.entry = img.funcs.front();
   }
   else if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
     img.peBase = coff->getImageBase();

@@ -13,6 +13,8 @@
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Target/AArch64/Lifter.h"
+#include "kraftwerk/Target/BPF/Helpers.h"
+#include "kraftwerk/Target/BPF/Lifter.h"
 #include "kraftwerk/Target/Common/Convention.h"
 #include "kraftwerk/Target/X86/MachineState.h"
 #include "kraftwerk/Target/X86/Passes.h"
@@ -492,6 +494,8 @@ specialValues(const common::ArchInfo &a) {
     return {{68, "__kraftwerk_tpidr_el0"}};
   if (a.arch == common::Arch::ARM)
     return {{61, "__kraftwerk_tpidruro"}};
+  if (a.arch == common::Arch::BPF)
+    return {};
   return {{38, "__kraftwerk_fsbase"}, {39, "__kraftwerk_gsbase"}};
 }
 
@@ -1820,6 +1824,7 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   ConventionInfo wci = common::conventionInfo(
       arch.arch == common::Arch::AArch64  ? x86::Convention::AAPCS64
       : arch.arch == common::Arch::X86_32 ? x86::Convention::Cdecl
+      : arch.arch == common::Arch::BPF    ? x86::Convention::EBPF
       : arch.arch == common::Arch::ARM
           ? (sig.returnsFP ? x86::Convention::AAPCSVFP : x86::Convention::AAPCS)
           : x86::Convention::SysV);
@@ -2831,6 +2836,26 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     std::optional<CallSummary> s;
     if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(target)) {
       uint64_t a = k->getZExtValue();
+      if (archI.arch == common::Arch::BPF && bpf::isHelperTarget(a)) {
+        int32_t id = bpf::helperIdFromTarget(a);
+        if (const bpf::HelperInfo *h = bpf::lookupHelper(id)) {
+          if (conv != Convention::None)
+            if (auto proto = PrototypeDB::forConvention(conv).function(h->name))
+              if (typedImportCall(c, *proto, conv, h->name)) {
+                ++rewritten;
+                continue;
+              }
+          name = h->name;
+        } else {
+          name = "bpf_helper_" + std::to_string(id);
+        }
+      } else if (archI.arch == common::Arch::BPF && bpf::isKfuncTarget(a)) {
+        uint64_t site = a & 0x0fff'ffffULL;
+        if (auto ext = image.bpfExternAt(site))
+          name = sanitize(*ext);
+        else
+          name = "bpf_kfunc_" + llvm::utohexstr(site, true);
+      } else {
       std::string user = nameOf ? nameOf(a) : std::string();
       // A function with a prototype of its own (C++ mangling, or a C name
       // the headers declare): a typed call under its symbol (or the user's
@@ -2856,6 +2881,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         name = "sub_" + llvm::utohexstr(a, true);
       if (callees)
         s = callees(a);
+      }
     } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(
                    llvm::isa<llvm::ZExtInst>(target)
                        ? llvm::cast<llvm::ZExtInst>(target)->getOperand(0)
@@ -3181,24 +3207,43 @@ unsigned eliminateDeadStackStores(llvm::Module &m) {
 
 /// After LLVM -O2 collapses phi nodes from rewritten state calls into poison,
 /// trim trailing poison/undef arguments from calls to unsummarized `sub_*`
-/// helpers (e.g. `sub_1003e6a20(*x0, poison, ...)` -> `sub_1003e6a20(*x0)`).
+/// helpers (e.g. `sub_1003e6a20(*x0, poison, ...)` -> `sub_1003e6a20(*x0)`)
+/// and unused variadic register slots on declared variadic functions (e.g.
+/// `bpf_trace_printk(fmt, len, v, poison, poison)`).
 unsigned trimTrailingUndefSubCalls(llvm::Module &m) {
   unsigned trimmed = 0;
-  std::vector<llvm::CallInst *> work;
+  struct WorkItem {
+    llvm::CallInst *call;
+    unsigned minArgs;
+    bool isVarArg;
+  };
+  std::vector<WorkItem> work;
   for (llvm::Function &f : m)
     for (llvm::Instruction &i : llvm::instructions(f))
       if (auto *c = llvm::dyn_cast<llvm::CallInst>(&i))
-        if (llvm::Function *callee = c->getCalledFunction())
-          if (callee->isDeclaration() &&
-              callee->getName().starts_with("sub_") && c->arg_size() > 0) {
+        if (llvm::Function *callee = c->getCalledFunction();
+            callee && callee->isDeclaration()) {
+          unsigned minArgs = 0;
+          bool eligible = false;
+          bool varArg = false;
+          if (callee->getName().starts_with("sub_")) {
+            eligible = true;
+          } else if (callee->isVarArg()) {
+            eligible = true;
+            varArg = true;
+            minArgs = callee->getFunctionType()->getNumParams();
+          }
+          if (eligible && c->arg_size() > minArgs) {
             llvm::Value *last = c->getArgOperand(c->arg_size() - 1);
             if (llvm::isa<llvm::PoisonValue>(last) ||
                 llvm::isa<llvm::UndefValue>(last))
-              work.push_back(c);
+              work.push_back({c, minArgs, varArg});
           }
-  for (llvm::CallInst *c : work) {
+        }
+  for (const WorkItem &item : work) {
+    llvm::CallInst *c = item.call;
     unsigned n = c->arg_size();
-    while (n > 0) {
+    while (n > item.minArgs) {
       llvm::Value *v = c->getArgOperand(n - 1);
       if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
         --n;
@@ -3213,7 +3258,9 @@ unsigned trimTrailingUndefSubCalls(llvm::Module &m) {
       args.push_back(c->getArgOperand(j));
       tys.push_back(c->getArgOperand(j)->getType());
     }
-    auto *fty = llvm::FunctionType::get(c->getType(), tys, false);
+    llvm::FunctionType *fty =
+        item.isVarArg ? c->getCalledFunction()->getFunctionType()
+                      : llvm::FunctionType::get(c->getType(), tys, false);
     llvm::IRBuilder<> b(c);
     auto *nc = b.CreateCall(fty, c->getCalledOperand(), args, c->getName());
     nc->setTailCallKind(c->getTailCallKind());
@@ -3611,6 +3658,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                           ? common::Arch::AArch64
                       : image.arch() == BinaryImage::Arch::ARM
                           ? common::Arch::ARM
+                      : image.arch() == BinaryImage::Arch::BPF
+                          ? common::Arch::BPF
                       : image.arch() == BinaryImage::Arch::X86_32
                           ? common::Arch::X86_32
                           : common::Arch::X86_64;

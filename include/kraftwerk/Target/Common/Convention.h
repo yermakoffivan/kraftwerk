@@ -45,6 +45,9 @@ enum class Convention {
   /// but floating-point arguments in s0-s15/d0-d7 and results in s0/d0
   /// (variadic functions use the base standard).
   AAPCSVFP,
+  /// Linux eBPF ABI: arguments in r1-r5, result in r0, r6-r9 and frame pointer
+  /// r10 preserved, 512-byte private stack below r10.
+  EBPF,
 };
 
 /// Either 32-bit Arm convention.

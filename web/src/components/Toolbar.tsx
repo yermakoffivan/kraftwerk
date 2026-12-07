@@ -8,9 +8,11 @@ import { THEMES, applyTheme, cancelLift, goBack, goForward, liftCurrent, setLift
 export function Toolbar() {
   const session = useStore((s) => s.session);
   const o = useStore((s) => s.liftOptions);
-  // AArch64 binaries come with aapcs64; their C functions return in x0.
+  // AArch64 binaries come with aapcs64 (x0), eBPF with ebpf (r0).
   const a64 = session?.abi === 'aapcs64';
-  const retReg = (o.abi || session?.abi) === 'aapcs64' ? 'x0' : 'rax';
+  const ebpf = session?.abi === 'ebpf';
+  const curAbi = o.abi || session?.abi;
+  const retReg = curAbi === 'aapcs64' ? 'x0' : curAbi === 'ebpf' ? 'r0' : 'rax';
   const theme = useStore((s) => s.theme);
   const version = useStore((s) => s.version);
   const lift = useStore((s) => s.lift);
@@ -74,9 +76,10 @@ export function Toolbar() {
         ABI
         <select value={o.abi} onChange={(e) => setLiftOptions({ abi: e.target.value })}>
           <option value="">none</option>
-          {!a64 && <option value="win64">win64</option>}
-          {!a64 && <option value="sysv">sysv</option>}
+          {!a64 && !ebpf && <option value="win64">win64</option>}
+          {!a64 && !ebpf && <option value="sysv">sysv</option>}
           {(a64 || !session) && <option value="aapcs64">aapcs64</option>}
+          {(ebpf || !session) && <option value="ebpf">ebpf</option>}
         </select>
       </label>
       <label title={`Signature of the LLVM views: the full machine state, or a C function taking the convention's argument registers and returning ${retReg} (void if no return path sets ${retReg}). Needs an ABI.`}>

@@ -236,7 +236,8 @@ export async function loadSession(session: SessionInfo | null) {
     return;
   }
   if (session.kind !== 'dex' && state.liftOptions.abi &&
-      (state.liftOptions.abi === 'aapcs64') !== (session.abi === 'aapcs64'))
+      ((state.liftOptions.abi === 'aapcs64') !== (session.abi === 'aapcs64') ||
+       (state.liftOptions.abi === 'ebpf') !== (session.abi === 'ebpf')))
     setLiftOptions({ abi: '' });
   if (session.kind === 'dex') {
     await loadDexSession(session.name);

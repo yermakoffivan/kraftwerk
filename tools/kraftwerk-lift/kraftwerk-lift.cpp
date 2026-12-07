@@ -61,7 +61,7 @@ static cl::opt<std::string> hexCode(
     "hex", cl::desc("lift raw code given as hex bytes instead of a binary"));
 static cl::opt<std::string> archName(
     "arch", cl::desc("architecture of --hex code and --list-semantics: "
-                     "x86-64 (default) or aarch64"),
+                     "x86-64 (default), x86-32, aarch64, arm, or bpf"),
     cl::init("x86-64"));
 static cl::opt<bool> listMCOpcodes(
     "list-mc-opcodes",
@@ -528,11 +528,16 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < digits.size(); i += 2)
       bytes.push_back(hexFromNibbles(digits[i], digits[i + 1]));
-    image = kraftwerk::BinaryImage::fromBytes(
-        hexBase, std::move(bytes),
-        *arch == kraftwerk::common::Arch::AArch64
-            ? kraftwerk::BinaryImage::Arch::AArch64
-            : kraftwerk::BinaryImage::Arch::X86_64);
+    auto imgArch = *arch == kraftwerk::common::Arch::AArch64
+                       ? kraftwerk::BinaryImage::Arch::AArch64
+                   : *arch == kraftwerk::common::Arch::X86_32
+                       ? kraftwerk::BinaryImage::Arch::X86_32
+                   : *arch == kraftwerk::common::Arch::ARM
+                       ? kraftwerk::BinaryImage::Arch::ARM
+                   : *arch == kraftwerk::common::Arch::BPF
+                       ? kraftwerk::BinaryImage::Arch::BPF
+                       : kraftwerk::BinaryImage::Arch::X86_64;
+    image = kraftwerk::BinaryImage::fromBytes(hexBase, std::move(bytes), imgArch);
     if (funcs.empty())
       funcs.push_back("0x" + utohexstr(hexBase, true));
   } else {
@@ -587,11 +592,12 @@ int main(int argc, char **argv) {
   bool isA64 = image->arch() == kraftwerk::BinaryImage::Arch::AArch64;
   if (!isA64 && image->arch() != kraftwerk::BinaryImage::Arch::X86_64 &&
       image->arch() != kraftwerk::BinaryImage::Arch::X86_32 &&
-      image->arch() != kraftwerk::BinaryImage::Arch::ARM) {
+      image->arch() != kraftwerk::BinaryImage::Arch::ARM &&
+      image->arch() != kraftwerk::BinaryImage::Arch::BPF) {
     errs() << inputFile << ": unsupported architecture\n";
     return 1;
   }
-  if (isA64 && emulateLoader) {
+  if ((isA64 || image->arch() == kraftwerk::BinaryImage::Arch::BPF) && emulateLoader) {
     errs() << "--emulate-loader is for PE (x86-64) only\n";
     return 1;
   }
@@ -607,6 +613,8 @@ int main(int argc, char **argv) {
             ? kraftwerk::common::Arch::X86_32
         : image->arch() == kraftwerk::BinaryImage::Arch::ARM
             ? kraftwerk::common::Arch::ARM
+        : image->arch() == kraftwerk::BinaryImage::Arch::BPF
+            ? kraftwerk::common::Arch::BPF
             : kraftwerk::common::Arch::X86_64;
     if (ca && *ca != imageArch)
       return std::nullopt;

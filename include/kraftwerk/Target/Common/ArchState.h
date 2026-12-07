@@ -29,7 +29,7 @@ namespace kraftwerk::common {
 /// write in 64-bit mode leaves it), r8-r15 unused.
 /// ARM (ARMv7-A, A32 and T32) likewise: 32-bit registers in 64-bit
 /// containers, d0-d31 as 64-bit values.
-enum class Arch { X86_64, AArch64, X86_32, ARM };
+enum class Arch { X86_64, AArch64, X86_32, ARM, BPF };
 
 /// What a state value is.
 enum class StateRole { GPR, StackPointer, Flag, Vector, Special, Memory };

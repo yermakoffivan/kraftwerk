@@ -38,8 +38,11 @@ function PseudoCMissing() {
   const o = lift?.options;
   const missing: string[] = [];
   if (!o?.abi) missing.push('an ABI');
-  if (o?.returns !== 'rax')
-    missing.push(`returns: ${(o?.abi || session?.abi) === 'aapcs64' ? 'x0' : 'rax'} (the C signature)`);
+  if (o?.returns !== 'rax') {
+    const abiName = o?.abi || session?.abi;
+    const retName = abiName === 'aapcs64' ? 'x0' : abiName === 'ebpf' ? 'r0' : 'rax';
+    missing.push(`returns: ${retName} (the C signature)`);
+  }
   if (!o?.optimize) missing.push('-O (LLVM optimization)');
   const abi = o?.abi || session?.abi || 'sysv';
   const fix = () => {

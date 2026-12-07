@@ -28,7 +28,7 @@ namespace kraftwerk {
 /// ELF, PE/COFF and Mach-O through llvm::object.
 class BinaryImage {
 public:
-  enum class Arch { X86_64, AArch64, Unknown, X86_32, ARM };
+  enum class Arch { X86_64, AArch64, Unknown, X86_32, ARM, BPF };
 
   struct Segment {
     uint64_t addr = 0;
@@ -44,6 +44,17 @@ public:
                                Arch arch = Arch::X86_64);
 
   Arch arch() const { return archKind; }
+  /// BPF: big-endian (`bpfeb`) vs little-endian (`bpfel`).
+  bool isBigEndian() const { return bpfBigEndian; }
+  /// Raw `.BTF` / `.BTF.ext` section bytes (eBPF ELF objects, when present).
+  llvm::ArrayRef<uint8_t> btfSection() const { return btfBytes; }
+  llvm::ArrayRef<uint8_t> btfExtSection() const { return btfExtBytes; }
+  /// External kfunc or unresolved BPF symbol referenced at instruction `addr`.
+  std::optional<std::string> bpfExternAt(uint64_t addr) const {
+    auto it = bpfExterns.find(addr);
+    return it == bpfExterns.end() ? std::nullopt
+                                  : std::optional<std::string>(it->second);
+  }
   /// PE/COFF (else ELF or Mach-O).
   bool isPE() const { return peFormat; }
   /// Mach-O (macOS, iOS).
@@ -214,6 +225,10 @@ public:
 
 private:
   Arch archKind = Arch::Unknown;
+  bool bpfBigEndian = false;
+  std::vector<uint8_t> btfBytes;
+  std::vector<uint8_t> btfExtBytes;
+  std::map<uint64_t, std::string> bpfExterns;
   bool peFormat = false;
   bool machoFormat = false;
   std::vector<std::string> notes;

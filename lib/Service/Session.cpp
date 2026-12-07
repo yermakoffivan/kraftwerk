@@ -5,6 +5,7 @@
 #include <atomic>
 #include "llvm/Support/FileSystem.h"
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Target/BPF/BTF.h"
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/DexSession.h"
@@ -64,9 +65,10 @@ Session::open(const std::string &path) {
   if (img->arch() != BinaryImage::Arch::X86_64 &&
       img->arch() != BinaryImage::Arch::X86_32 &&
       img->arch() != BinaryImage::Arch::ARM &&
+      img->arch() != BinaryImage::Arch::BPF &&
       img->arch() != BinaryImage::Arch::AArch64)
     return llvm::createStringError(
-        "only x86-64, i386 and AArch64 binaries are supported");
+        "only x86-64, i386, ARM, AArch64 and eBPF binaries are supported");
   std::unique_ptr<Session> s(new Session());
   s->filePath = path;
   s->snapshotOpen = openAsSnapshot;
@@ -75,6 +77,10 @@ Session::open(const std::string &path) {
                                              /*RequiresNullTerminator=*/false))
     s->pe = (*buf)->getBufferSize() > 2 && (*buf)->getBuffer().starts_with("MZ");
   s->original = std::move(*img);
+  if (!s->original.btfSection().empty()) {
+    bpf::BtfInfo btf = bpf::parseBTF(s->original.btfSection());
+    service::registerBtfTypes(btf);
+  }
   // Android native libraries: functions registered with RegisterNatives
   // get names and JNI prototypes; a library extracted from an APK
   // (APK.kraftwerk-libs/lib/<abi>/x.so) also gets its Java_* exports typed

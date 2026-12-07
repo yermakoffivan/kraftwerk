@@ -1,0 +1,64 @@
+# eBPF binaries in kraftwerk-server: ET_REL loading with synthetic VAs and
+# relocation patching, standalone RFC 9669 disassembly with BPF helper and
+# subprogram names, BTF struct/prototype recovery, feature tags, and big-endian.
+# REQUIRES: bpf-cross
+# RUN: %clang-bpf-v4 %S/../Inputs/bpf/ebpf.c -o %t.o
+# RUN: %clang-bpfeb %S/../Inputs/bpf/ebpf.c -o %t.be.o
+
+# Function list and automatic crypto feature tags.
+# RUN: kraftwerk-server %t.o --tool=list_functions --tool-args='{"limit":100}' | FileCheck %s --check-prefix=LIST
+# LIST-DAG: mix_hash
+# LIST-DAG: v4_signed_bswap
+# LIST-DAG: atomics_ops
+# LIST-DAG: xdp_counter
+# LIST-DAG: bpf_sha256_init {{.*}} [sha256]
+# LIST-DAG: bpf_crc32_step {{.*}} [crc32]
+
+# Disassembly: helper names, subprogram call target, atomic rmw.
+# RUN: kraftwerk-server %t.o --tool=disassemble --tool-args='{"addr":"xdp_counter","count":30}' | FileCheck %s --check-prefix=DIS
+# DIS: xdp_counter:
+# DIS: call bpf_map_lookup_elem ; #1
+# DIS: call 0x{{[0-9a-f]+}} ; mix_hash
+# DIS: lock_add_fetch64
+# DIS: call bpf_trace_printk ; #6
+# DIS: exit
+
+# Disassembly of v4 instructions (ldxsh, sdiv64, bswap64) and atomics.
+# RUN: kraftwerk-server %t.o --tool=disassemble --tool-args='{"addr":"v4_signed_bswap","count":15}' | FileCheck %s --check-prefix=DISV4
+# DISV4: v4_signed_bswap:
+# DISV4: ldxsh
+# DISV4: sdiv64
+# DISV4: bswap64
+# DISV4: exit
+
+# RUN: kraftwerk-server %t.o --tool=disassemble --tool-args='{"addr":"atomics_ops","count":15}' | FileCheck %s --check-prefix=DISATOM
+# DISATOM: atomics_ops:
+# DISATOM: lock_add_fetch64
+# DISATOM: lock_xchg64
+# DISATOM: lock_cmpxchg64
+
+# Pseudo-C with BTF struct fields, typed helpers, trimmed variadic args, and subprog call.
+# RUN: kraftwerk-server %t.o --tool=lift --tool-args='{"addr":"xdp_counter","view":"c"}' | FileCheck %s --check-prefix=XDP
+# XDP: int xdp_counter(struct xdp_md *ctx) {
+# XDP: ctx->ingress_ifindex
+# XDP: bpf_map_lookup_elem(
+# XDP: mix_hash(
+# XDP: ctx->data_end - ctx->data
+# XDP-NOT: undef
+# XDP: bpf_trace_printk(
+
+# Pseudo-C for v4_signed_bswap (BTF prototype + __builtin_bswap64).
+# RUN: kraftwerk-server %t.o --tool=lift --tool-args='{"addr":"v4_signed_bswap","view":"c"}' | FileCheck %s --check-prefix=CV4
+# CV4: int64_t v4_signed_bswap(int64_t a, int64_t b, int16_t *p) {
+# CV4: __builtin_bswap64(
+
+# Big-endian eBPF (bpfeb): disassembly and pseudo-C lift match little-endian.
+# RUN: kraftwerk-server %t.be.o --tool=disassemble --tool-args='{"addr":"v4_signed_bswap","count":15}' | FileCheck %s --check-prefix=BE
+# BE: v4_signed_bswap:
+# BE: ldxsh
+# BE: sdiv64
+# BE: bswap64
+# RUN: kraftwerk-server %t.be.o --tool=lift --tool-args='{"addr":"mix_hash","view":"c"}' | FileCheck %s --check-prefix=BEC
+# BEC: uint64_t mix_hash(uint64_t x, uint64_t y) {
+# BEC: 0xbf58476d1ce4e5b9
+# BEC: 0x9e3779b97f4a7c15

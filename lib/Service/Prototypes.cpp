@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Target/BPF/BTF.h"
+#include "kraftwerk/Target/BPF/Helpers.h"
 
 #include <map>
 #include "kraftwerk/Service/JNI.h"
@@ -350,11 +352,98 @@ static std::optional<Prototype> darwinPrototype(llvm::StringRef name) {
   return std::nullopt;
 }
 
+namespace {
+
+std::mutex gExtraRecordsMu;
+std::map<std::string, RecordType, std::less<>> gExtraRecords;
+
+CType bpfKindToCType(char k) {
+  switch (k) {
+  case 'v': return {"void", CType::Void, 0, false};
+  case 'p': return {"void *", CType::Int, 8, true};
+  case 's': return {"const char *", CType::Int, 8, true};
+  case 'l': return {"long", CType::Int, 8, false};
+  case 'u': return {"uint64_t", CType::Int, 8, false};
+  case 'i': return {"int", CType::Int, 4, false};
+  case 'w': return {"uint32_t", CType::Int, 4, false};
+  default: return {"uint64_t", CType::Int, 8, false};
+  }
+}
+
+Prototype bpfHelperToPrototype(const bpf::HelperInfo &h) {
+  Prototype p;
+  p.name = h.name;
+  p.ret = bpfKindToCType(h.retKind);
+  p.variadic = h.variadic;
+  p.source = "Linux BPF UAPI";
+  llvm::SmallVector<llvm::StringRef, 6> names;
+  if (h.argNames && *h.argNames)
+    llvm::StringRef(h.argNames).split(names, ',');
+  for (size_t i = 0; h.argKinds && h.argKinds[i]; ++i) {
+    std::string nm = i < names.size() ? names[i].str()
+                                      : ("arg" + std::to_string(i));
+    p.params.push_back({std::move(nm), bpfKindToCType(h.argKinds[i])});
+  }
+  return p;
+}
+
+} // namespace
+
+void kraftwerk::service::registerBtfTypes(const bpf::BtfInfo &btf) {
+  if (!btf.valid)
+    return;
+  {
+    std::lock_guard<std::mutex> g(gExtraRecordsMu);
+    for (const auto &[name, st] : btf.structs) {
+      RecordType r;
+      r.name = name;
+      r.isUnion = st.isUnion;
+      r.size = st.size;
+      for (const bpf::BtfField &f : st.fields) {
+        RecordField rf;
+        rf.name = f.name;
+        rf.bitOffset = int64_t(f.bitOffset);
+        rf.type.spelling = f.typeName;
+        rf.type.cls = CType::Int;
+        rf.type.size = f.byteSize ? f.byteSize : 8;
+        rf.type.pointer = f.isPointer;
+        r.fields.push_back(std::move(rf));
+      }
+      gExtraRecords[name] = std::move(r);
+    }
+  }
+  for (const auto &[name, fn] : btf.funcs) {
+    Prototype p;
+    p.name = name;
+    p.source = "BTF";
+    if (fn.ret.isVoid) {
+      p.ret = {"void", CType::Void, 0, false};
+    } else {
+      p.ret.spelling = fn.ret.typeName;
+      p.ret.cls = CType::Int;
+      p.ret.size = fn.ret.byteSize ? fn.ret.byteSize : 8;
+      p.ret.pointer = fn.ret.isPointer;
+    }
+    for (const bpf::BtfParam &bp : fn.params) {
+      CType ct;
+      ct.spelling = bp.typeName;
+      ct.cls = bp.isVoid ? CType::Void : CType::Int;
+      ct.size = bp.byteSize ? bp.byteSize : 8;
+      ct.pointer = bp.isPointer;
+      p.params.push_back({bp.name, ct});
+    }
+    registerPrototype(p);
+  }
+}
+
 std::optional<Prototype> PrototypeDB::function(llvm::StringRef name) const {
   llvm::StringRef plain = plainName(name);
   if (plain.starts_with("__aeabi_"))
     if (auto p = aeabiPrototype(plain))
       return p;
+  if (plain.starts_with("bpf_"))
+    if (const bpf::HelperInfo *h = bpf::lookupHelperByName(plain))
+      return bpfHelperToPrototype(*h);
   if (auto p = darwinPrototype(plain))
     return p;
   // JNI entry points found in the binary or declared in the app's DEX.
@@ -376,6 +465,11 @@ std::optional<Prototype> PrototypeDB::function(llvm::StringRef name) const {
 }
 
 const RecordType *PrototypeDB::record(llvm::StringRef name) const {
+  {
+    std::lock_guard<std::mutex> g(gExtraRecordsMu);
+    if (auto it = gExtraRecords.find(name); it != gExtraRecords.end())
+      return &it->second;
+  }
   auto it = records.find(name);
   return it == records.end() ? nullptr : &it->second;
 }

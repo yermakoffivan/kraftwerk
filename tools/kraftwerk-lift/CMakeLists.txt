@@ -3,6 +3,7 @@ llvm_update_compile_flags(kraftwerk-lift)
 target_link_libraries(kraftwerk-lift PRIVATE
   KraftwerkX86
   KraftwerkAArch64
+  KraftwerkBPF
   KraftwerkEmu
   KraftwerkVM
   KraftwerkMachToLLVM

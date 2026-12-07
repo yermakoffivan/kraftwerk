@@ -3,6 +3,8 @@
 #include "kraftwerk/Service/Disassembler.h"
 
 #include "kraftwerk/Target/AArch64/Decoder.h"
+#include "kraftwerk/Target/BPF/Decoder.h"
+#include "kraftwerk/Target/BPF/Helpers.h"
 #ifdef KRAFTWERK_HAVE_ARM
 #include "kraftwerk/Target/ARM/Decoder.h"
 #include "kraftwerk/Target/ARM/Lifter.h"
@@ -197,9 +199,70 @@ static Insn decodeArm(const BinaryImage &image, uint64_t addr) {
 }
 #endif
 
+static Insn decodeBpf(const BinaryImage &image, uint64_t addr) {
+  Insn out;
+  out.addr = addr;
+  llvm::ArrayRef<uint8_t> bytes = image.bytesAt(addr);
+  if (bytes.size() < 8 || (addr & 7)) {
+    out.kind = Insn::Kind::Invalid;
+    out.length = bytes.empty() ? 1 : std::min<unsigned>(bytes.size(), 8);
+    if (bytes.empty()) {
+      out.text = "?? (unmapped)";
+      out.mnemonic = "db";
+      return out;
+    }
+    out.bytes.assign(bytes.begin(), bytes.begin() + out.length);
+    out.mnemonic = "db";
+    out.text = llvm::formatv("db 0x{0:x-2}", bytes[0]).str();
+    return out;
+  }
+  bpf::DecodedInsn d = bpf::decode(bytes, image.isBigEndian());
+  if (!d.valid) {
+    out.kind = Insn::Kind::Invalid;
+    out.length = 8;
+    out.bytes.assign(bytes.begin(), bytes.begin() + 8);
+    out.mnemonic = ".quad";
+    uint64_t w = 0;
+    for (unsigned i = 0; i < 8; ++i)
+      w |= uint64_t(bytes[i]) << (8 * i);
+    out.text = llvm::formatv(".quad 0x{0:x-16}", w).str();
+    return out;
+  }
+  out.length = d.length;
+  out.bytes.assign(bytes.begin(), bytes.begin() + d.length);
+  out.text = bpf::format(d, addr, &out.mnemonic);
+  if (d.isKfuncCall()) {
+    if (auto ext = image.bpfExternAt(addr)) {
+      out.mnemonic = "call";
+      out.text = "call " + *ext + " ; kfunc";
+    }
+  }
+  if (d.isExit())
+    out.kind = Insn::Kind::Ret;
+  else if (d.isUncondJump()) {
+    out.kind = Insn::Kind::Jump;
+    out.target = d.branchTarget(addr);
+  } else if (d.isCondJump()) {
+    out.kind = Insn::Kind::CondJump;
+    out.target = d.branchTarget(addr);
+  } else if (d.isCall()) {
+    out.kind = Insn::Kind::Call;
+    if (d.isSubprogCall())
+      out.target = d.branchTarget(addr);
+  }
+  if (d.isLddw() && d.imm64 > 0xffff)
+    out.absRef = d.imm64;
+  else if (!d.isCall() && !d.isExit() && !d.isUncondJump() &&
+           uint32_t(d.imm) > 0xffff)
+    out.absRef = uint64_t(uint32_t(d.imm));
+  return out;
+}
+
 Insn Disassembler::decode(const BinaryImage &image, uint64_t addr) const {
   if (image.arch() == BinaryImage::Arch::AArch64)
     return decodeA64(image, addr);
+  if (image.arch() == BinaryImage::Arch::BPF)
+    return decodeBpf(image, addr);
 #ifdef KRAFTWERK_HAVE_ARM
   if (image.arch() == BinaryImage::Arch::ARM)
     return decodeArm(image, addr);
@@ -657,8 +720,51 @@ struct TagDetector {
       observeA64(in, mn, text, rest);
     else if (arch == BinaryImage::Arch::ARM)
       observeArm(in, mn, text, rest);
+    else if (arch == BinaryImage::Arch::BPF)
+      observeBpf(in, mn, text, rest);
     else
       observeX86(in, mn, text, rest);
+  }
+
+  void observeBpf(const Insn &in, llvm::StringRef mn, llvm::StringRef text,
+                  llvm::StringRef rest) {
+    if (mn == "xor32" || mn == "xor64") {
+      ++xors;
+      ++bitwiseOps;
+      hasByteXor = true;
+    } else if (mn == "and32" || mn == "and64") {
+      ++ands;
+      ++bitwiseOps;
+      if (rest.ends_with("0xff") || rest.ends_with("255"))
+        hasByteMaskOr256 = true;
+    } else if (mn == "or32" || mn == "or64") {
+      ++bitwiseOps;
+    } else if (mn == "mul32" || mn == "mul64") {
+      ++muls;
+    } else if (mn == "lsh32" || mn == "lsh64" || mn == "rsh32" ||
+               mn == "rsh64" || mn == "arsh32" || mn == "arsh64") {
+      ++shifts;
+    } else if (mn == "add32" || mn == "add64" || mn == "sub32" ||
+               mn == "sub64") {
+      ++addSubs;
+    } else if (mn == "ldxb" || mn == "ldxsb") {
+      ++byteLoads;
+      if (firstByteLoadAddr == 0)
+        firstByteLoadAddr = in.addr;
+    } else if (mn == "stb" || mn == "stxb") {
+      ++byteStores;
+    } else if (mn == "call" && rest.contains("bpf_sys_bpf")) {
+      hasSyscall = true;
+    }
+    if (rest.ends_with("0x100") || rest.ends_with("256")) {
+      has256 = true;
+      hasByteMaskOr256 = true;
+    }
+    if (in.absRef) {
+      noteConst(*in.absRef);
+      if (!image.isExecutable(*in.absRef))
+        noteDataRef(*in.absRef);
+    }
   }
 
   void observeX86(const Insn &in, llvm::StringRef mn, llvm::StringRef text,
