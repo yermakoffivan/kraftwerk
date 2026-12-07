@@ -67,8 +67,10 @@ struct RecordField {
   std::string name;
   CType type;
   int64_t bitOffset = -1;
-  /// An array field: its element size and count (0 if not an array).
+  /// An array field: its element size and count (0 if not an array), and
+  /// the element's fields if it is a record (offsets within the element).
   unsigned elemSize = 0, count = 0;
+  std::vector<RecordField> elemFields;
 };
 
 struct RecordType {
@@ -80,6 +82,8 @@ struct RecordType {
   /// starts ("OptionalHeader.Magic", "szName[3]"; the last of union members
   /// at the same offset); empty if none.
   std::string fieldAt(int64_t offset) const;
+  /// fieldAt over a field list (a record's, or an array element's).
+  static std::string fieldAt(const std::vector<RecordField> &fields, int64_t offset);
   /// Multi-line C definition with offsets as comments.
   std::string text() const;
 };

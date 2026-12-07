@@ -87,6 +87,13 @@ void addFields(const TypeLibrary &lib, const json::Object &rec, const std::strin
         uint64_t es = lib.layout(*a->get("array")).size;
         if (es)
           fd.elemSize = unsigned(es), fd.count = unsigned(*n);
+        // Records as elements: their fields, relative to the element.
+        const json::Value *r = lib.resolve(*a->get("array"));
+        const json::Object *ro = r ? r->getAsObject() : nullptr;
+        if (const json::Object *body = !ro                     ? nullptr
+                                       : ro->getObject("struct") ? ro->getObject("struct")
+                                                                 : ro->getObject("union"))
+          addFields(lib, *body, "", 0, fd.elemFields);
       }
     out.push_back(fd);
   }
@@ -122,19 +129,34 @@ std::string Prototype::text() const {
   return s + ")";
 }
 
-std::string RecordType::fieldAt(int64_t offset) const {
+std::string RecordType::fieldAt(int64_t offset) const { return fieldAt(fields, offset); }
+
+std::string RecordType::fieldAt(const std::vector<RecordField> &fields, int64_t offset) {
   std::string exact;
   for (const RecordField &f : fields)
     if (f.bitOffset == offset * 8 && !f.name.empty())
       exact = f.name;
+  // An array of records at its start: its first element's first field.
+  for (const RecordField &f : fields)
+    if (f.name == exact && f.count && !f.elemFields.empty())
+      if (std::string in = fieldAt(f.elemFields, 0); !in.empty())
+        return exact + "[0]." + in;
   if (!exact.empty() || offset < 0)
     return exact;
   for (const RecordField &f : fields) {
     if (!f.count || f.bitOffset < 0 || f.bitOffset % 8 || f.name.empty())
       continue;
     int64_t rel = offset - f.bitOffset / 8;
-    if (rel > 0 && rel < int64_t(f.elemSize) * f.count && rel % f.elemSize == 0)
-      return f.name + "[" + std::to_string(rel / f.elemSize) + "]";
+    if (rel <= 0 || rel >= int64_t(f.elemSize) * f.count)
+      continue;
+    std::string elem = f.name + "[" + std::to_string(rel / f.elemSize) + "]";
+    int64_t inner = rel % f.elemSize;
+    if (!f.elemFields.empty()) {
+      if (std::string in = fieldAt(f.elemFields, inner); !in.empty())
+        return elem + "." + in;
+    } else if (inner == 0) {
+      return elem;
+    }
   }
   return "";
 }

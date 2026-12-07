@@ -50,7 +50,9 @@
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"map_it","view":"c"}' | FileCheck %s --check-prefix=MMAP
 # MMAP: #include <stddef.h>
 # MMAP: #include <sys/mman.h>
-# MMAP: mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+# A pointer type with `*`, compared with NULL.
+# MMAP: void *ret = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+# MMAP-NEXT: return (uint64_t)(ret != NULL);
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"open_it","view":"c"}' | FileCheck %s --check-prefix=OPEN
 # OPEN: #include <fcntl.h>
 # OPEN: open("/etc/passwd", O_RDWR | O_CREAT
@@ -59,3 +61,7 @@
 # NEST: lpConsoleScreenBufferInfoEx->ColorTable[5]
 # NEST-SAME: lpConsoleScreenBufferInfoEx->dwCursorPosition.Y
 # NEST-SAME: lpConsoleScreenBufferInfoEx->ColorTable[(uintptr_t)hConsoleOutput & 0xf]
+# Fields inside array elements of record type, constant and variable index.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"ImageRvaToVa","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ELEM
+# ELEM: NtHeaders->OptionalHeader.DataDirectory[1].Size
+# ELEM-SAME: NtHeaders->OptionalHeader.DataDirectory[(uint64_t)Rva & 0xf].VirtualAddress

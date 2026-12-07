@@ -258,9 +258,14 @@ gives the access path (`ColorTable[3]`; the last union member at an
 offset) for every naming site. A load or store at `ptrtoint p + C + idx *
 size` through a record pointer parameter prints as `p->arr[idx]` (index
 forms `idx << k`, `idx * size`, `(idx << k) & mask`); address computations
-used only by such accesses are folded away. Still open: fields inside
-array elements of record type (`DataDirectory[1].Size`), variable indexes
-through stack and global objects, types of non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
+used only by such accesses are folded away. Arrays of records carry their
+element's fields (`RecordField::elemFields`): `DataDirectory[1].Size` at
+constant offsets and `DataDirectory[i].VirtualAddress` at variable
+indexes (scaled by the element size; the member must have the access's
+size). Variable types may be pointers spelled with `*` (`void *ret =
+mmap(...)`), declared one per line; arrays and function types stay
+integers. Still open: variable indexes through stack and global objects,
+types of non-library calls, pointer types with `*`, `p->arr[i]` and nested structs,
 the self-contained option.
 
 ## Phase 7 (later): editing

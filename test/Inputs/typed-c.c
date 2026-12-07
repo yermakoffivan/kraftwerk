@@ -82,3 +82,12 @@ MS int SetConsoleScreenBufferInfoEx(void *h, struct buffer_info *info) {
   info->colors[3] = 0xff00ff;
   return info->cursor.y + (int)info->colors[5] + (int)info->colors[(unsigned long long)h & 15];
 }
+
+// Fields inside array elements of record type:
+// NtHeaders->OptionalHeader.DataDirectory[1].Size and [i].VirtualAddress
+// (IMAGE_NT_HEADERS64: the data directories at 0x88, 8 bytes each).
+MS void *ImageRvaToVa(unsigned char *nt, unsigned char *base, unsigned rva, void *last) {
+  unsigned imports = *(unsigned *)(nt + 0x88 + 8 + 4);
+  unsigned dir = *(unsigned *)(nt + 0x88 + (unsigned long long)(rva & 15) * 8);
+  return base + dir + imports;
+}

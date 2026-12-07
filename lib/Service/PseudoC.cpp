@@ -833,49 +833,65 @@ class Printer {
       const kraftwerk::service::RecordType *rec = types->recordForType(param_types[a->getArgNo()], true);
       if (!rec)
         continue;
-      // The index: idx << k, idx * size, (idx << k) & mask, or idx (size 1).
-      std::string idx;
+      // The index, scaled by the element size: idx << k, idx * size,
+      // (idx << k) & mask, or idx (size 1).
       auto *xo = llvm::dyn_cast<llvm::BinaryOperator>(x);
-      auto shiftOf = [&](const llvm::BinaryOperator *o) -> const llvm::Value * {
-        if (!o)
+      auto index = [&](uint64_t scale) -> std::optional<std::string> {
+        auto shiftOf = [&](const llvm::BinaryOperator *o) -> const llvm::Value * {
+          auto *k = o ? llvm::dyn_cast<llvm::ConstantInt>(o->getOperand(1)) : nullptr;
+          if (!k)
+            return nullptr;
+          if (o->getOpcode() == llvm::Instruction::Shl && k->getZExtValue() < 64 &&
+              (uint64_t(1) << k->getZExtValue()) == scale)
+            return o->getOperand(0);
+          if (o->getOpcode() == llvm::Instruction::Mul && k->getZExtValue() == scale)
+            return o->getOperand(0);
           return nullptr;
-        auto *k = llvm::dyn_cast<llvm::ConstantInt>(o->getOperand(1));
-        if (!k)
-          return nullptr;
-        if (o->getOpcode() == llvm::Instruction::Shl && (uint64_t(1) << k->getZExtValue()) == es)
-          return o->getOperand(0);
-        if (o->getOpcode() == llvm::Instruction::Mul && k->getZExtValue() == es)
-          return o->getOperand(0);
-        return nullptr;
+        };
+        if (const llvm::Value *v = shiftOf(xo))
+          return Value(v).s;
+        if (xo && xo->getOpcode() == llvm::Instruction::And && llvm::isa<llvm::ConstantInt>(xo->getOperand(1))) {
+          uint64_t mask = llvm::cast<llvm::ConstantInt>(xo->getOperand(1))->getZExtValue();
+          const llvm::Value *v = shiftOf(llvm::dyn_cast<llvm::BinaryOperator>(xo->getOperand(0)));
+          if (v && mask % scale == 0)
+            return Paren(Value(v), kBitAnd) + " & " + Hex(mask / scale);
+          return std::nullopt;
+        }
+        if (scale == 1)
+          return Value(x).s;
+        return std::nullopt;
       };
-      if (const llvm::Value *v = shiftOf(xo)) {
-        idx = Value(v).s;
-      } else if (xo && xo->getOpcode() == llvm::Instruction::And && llvm::isa<llvm::ConstantInt>(xo->getOperand(1))) {
-        uint64_t mask = llvm::cast<llvm::ConstantInt>(xo->getOperand(1))->getZExtValue();
-        const llvm::Value *v = shiftOf(llvm::dyn_cast<llvm::BinaryOperator>(xo->getOperand(0)));
-        if (!v || mask % es)
-          continue;
-        idx = Paren(Value(v), kBitAnd) + " & " + Hex(mask / es);
-      } else if (es == 1) {
-        idx = Value(x).s;
-      } else {
-        continue;
-      }
       for (const kraftwerk::service::RecordField &f : rec->fields) {
-        if (!f.count || f.elemSize != es || f.bitOffset < 0 || f.bitOffset % 8)
+        if (!f.count || !f.elemSize || f.bitOffset < 0 || f.bitOffset % 8)
           continue;
-        int64_t rel = c - f.bitOffset / 8;
-        if (rel < 0 || rel >= int64_t(es) * f.count || rel % int64_t(es))
+        int64_t rel = c - f.bitOffset / 8, scale = f.elemSize;
+        if (rel < 0 || rel >= scale * f.count)
           continue;
-        if (rel)
-          idx = idx + " + " + std::to_string(rel / es);
+        // The element itself (its size the access's) or a field in it.
+        std::string member;
+        if (f.elemFields.empty()) {
+          if (rel % scale || uint64_t(scale) != es)
+            continue;
+        } else {
+          member = kraftwerk::service::RecordType::fieldAt(f.elemFields, rel % scale);
+          bool fits = false;  // a field of the access's size
+          for (const kraftwerk::service::RecordField &ef : f.elemFields)
+            fits |= ef.name == member && ef.type.size == es;
+          if (!fits)
+            continue;
+        }
+        auto idx = index(uint64_t(scale));
+        if (!idx)
+          continue;
+        if (rel / scale)
+          *idx += " + " + std::to_string(rel / scale);
         if (parts) {
           parts->push_back(ip);
           parts->push_back(sum);
           if (bi)
             parts->push_back(bi);
         }
-        return names[a] + "->" + f.name + "[" + idx + "]";
+        return names[a] + "->" + f.name + "[" + *idx + "]" + (member.empty() ? "" : "." + member);
       }
     }
     return std::nullopt;
@@ -1360,6 +1376,23 @@ class Printer {
   std::set<const llvm::Instruction *> live;
   std::map<const llvm::AtomicCmpXchgInst *, std::pair<std::string, std::string>> cmpxchg_names;  // old, ok
   std::string NewName(const llvm::Value *v);
+  // Kraftwerk: a declaration ("uint64_t x", "char *s"), and the lines
+  // declaring `ns` (pointer types one per line: "char *a, b" would not be).
+  static std::string Decl(const std::string &t, const std::string &n) {
+    return t + (!t.empty() && t.back() == '*' ? "" : " ") + n;
+  }
+  static std::string DeclList(const std::string &t, const std::vector<std::string> &ns) {
+    std::string out;
+    if (t.find('*') != std::string::npos) {
+      for (const std::string &n : ns)
+        out += "    " + Decl(t, n) + ";\n";
+      return out;
+    }
+    out = "    " + t + " ";
+    for (size_t k = 0; k < ns.size(); ++k)
+      out += (k ? ", " : "") + ns[k];
+    return out + ";\n";
+  }
   // Kraftwerk: types and names of values from the platform types (see
   // InferTypes); VarType is the declared type of a printed value.
   std::map<const llvm::Value *, std::string> var_types, name_hints;
@@ -1898,10 +1931,11 @@ void Printer::InferTypes() {
     }
     if (t.empty() || !jt)
       continue;
-    // A name only ("HANDLE", "DWORD", "int"): a declaration list stays C.
+    // A name, or a pointer to one ("HANDLE", "int", "char *", "struct
+    // stat *"): no arrays or function types (declarators around the name).
     bool ident = std::isalpha((unsigned char)t[0]) || t[0] == '_';
     for (char ch : t)
-      ident = ident && (std::isalnum((unsigned char)ch) || ch == '_' || ch == ' ');
+      ident = ident && (std::isalnum((unsigned char)ch) || ch == '_' || ch == ' ' || ch == '*');
     if (!ident || t == "void")
       continue;
     auto lay = lib->layout(*jt);
@@ -2919,7 +2953,7 @@ std::string Printer::Print() {
     if (multi) {
       stmt(name + " = " + expr + ";");
     } else {
-      stmt((t.empty() ? "UNSUPPORTED_TYPE" : t) + " " + name + " = " + expr + ";");
+      stmt(Decl(t.empty() ? "UNSUPPORTED_TYPE" : t, name) + " = " + expr + ";");
     }
     if (t.empty()) {
       ++unsupported;
@@ -3780,10 +3814,7 @@ std::string Printer::Print() {
         byType[lt != local_types.end() ? lt->second : CType(l.type)].push_back(l.name);
       }
     for (auto &[t, ns] : byType) {
-      std::string line = "    " + t + " ";
-      for (size_t k = 0; k < ns.size(); ++k)
-        line += (k ? ", " : "") + ns[k];
-      out << line << ";\n";
+      out << DeclList(t, ns);
     }
   }
   for (auto &bb : F)  // Kraftwerk: struct objects it named, and where they are
@@ -3792,11 +3823,7 @@ std::string Printer::Print() {
         out << "    // " << *n << ": at " << Compute(&i).s << "\n";
   if (multi) {
     for (auto &[t, ns] : decls) {
-      std::string line = "    " + t + " ";
-      for (size_t k = 0; k < ns.size(); ++k) {
-        line += (k ? ", " : "") + ns[k];
-      }
-      out << line << ";\n";
+      out << DeclList(t, ns);
     }
   }
   // a label only reached by falling through is dropped (-Wunused-label)
