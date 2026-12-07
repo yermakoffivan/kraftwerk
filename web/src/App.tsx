@@ -3,8 +3,7 @@ import { useEffect, useRef } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
 import { api, big, hex } from './api';
 import {
-  THEMES, type ThemeName, runCveCheck, applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions,
-} from './store';
+  setDemangle, THEMES, type ThemeName, runCveCheck, applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions, shownName } from './store';
 import { Toolbar } from './components/Toolbar';
 import { FunctionsPane } from './components/FunctionsPane';
 import { DisasmPane, openXrefs } from './components/DisasmPane';
@@ -105,7 +104,8 @@ function defaultLayout(a: DockviewApi) {
 /** Deep links: ?fn=ADDR opens a function (and lifts it); view=c|mach|llvm|
  *  llvmOpt|asm picks the output tab, graph=1 shows the graph, show=ID,ID
  *  brings panes to the front (patch, jobs, xrefs, ...); abi=, resolve=,
- *  mba= set the lift options first. theme=ID is applied at startup. */
+ *  mba= set the lift options first; demangle=1|0 shows C++ names demangled
+ *  (or not). theme=ID is applied at startup. */
 function openDeepLink() {
   const q = new URLSearchParams(location.search);
   const opts: Record<string, unknown> = {};
@@ -115,6 +115,7 @@ function openDeepLink() {
   if (q.has('devirt')) opts.devirtualize = q.get('devirt') === '1';
   if (q.has('snapshot')) opts.snapshot = q.get('snapshot') === '1';
   if (Object.keys(opts).length) setLiftOptions(opts as any);
+  if (q.has('demangle')) setDemangle(q.get('demangle') === '1');
   const view = q.get('view');
   if (view) setState({ outputTab: view as any });
   if (q.get('graph') === '1') showPane('graph');
@@ -139,6 +140,7 @@ export function App() {
   const wasmStatus = useWasmStatus();
   const cursor = useStore((s) => s.cursor);
   const func = useStore((s) => s.func);
+  useStore((s) => s.demangle); // names shown demangled
   const lift = useStore((s) => s.lift);
   const theme = useStore((s) => s.theme);
 
@@ -211,7 +213,7 @@ export function App() {
       <div className="statusbar">
         <span className="grow">{session?.kind === 'wasm' ? wasmStatus : session?.kind === 'js' ? jsStatus : status}</span>
         {session && <span>{session.format} · {session.name}{session.loader ? ' · loader applied' : ''}</span>}
-        {func && <span>{displayName(big(func.addr))}</span>}
+        {func && <span>{shownName(displayName(big(func.addr)))}</span>}
         {cursor !== null && <span>{hex(cursor)}</span>}
         {lift?.running && <span>lifting… {lift.elapsed.toFixed(1)}s</span>}
         <span title="Keys">{session?.kind === 'wasm' ? 'n rename function · Esc back' : session?.kind === 'js' ? 'n rename variable · Esc back' : 'F5 lift · Space graph · g goto · n rename · ; comment · x xrefs · Esc back'}</span>

@@ -5,7 +5,7 @@ import { Splash } from './Logo';
 
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, big, hex, type Insn, type Segment } from '../api';
-import { followAddress, getState, knownName, navigate, refreshFunctions, segmentOf, setCursorLen, setState, useStore, displayName } from '../store';
+import { followAddress, getState, knownName, navigate, refreshFunctions, segmentOf, setCursorLen, setState, useStore, displayName, shownName } from '../store';
 import { VirtualList, type VirtualListHandle } from './VirtualList';
 import { CveBubble } from './CveBubble';
 
@@ -25,7 +25,7 @@ function NumberOperand({ tok }: { tok: string }) {
   try { a = big(tok); } catch { return <span className="d-num">{tok}</span>; }
   const sg = a >= 0x1000n ? segmentOf(a) : undefined;
   if (!sg) return <span className="d-num">{tok}</span>;
-  const name = knownName(a);
+  const name = shownName(knownName(a));
   return (
     <a className="d-link" onClick={(e) => { e.stopPropagation(); followAddress(a); }}
        title={`${tok}${name ? ' ' + name : ''} in ${sg.name || 'segment'} (${sg.exec ? 'code: disassembly view' : 'data: hex view'})`}>
@@ -38,7 +38,7 @@ function DataOperands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint) =>
   const ops = insn.text.slice(insn.text.indexOf(' ') + 1);
   if (insn.ref) {
     const a = big(insn.ref);
-    const name = insn.refName ?? getState().names.get(a);
+    const name = shownName(insn.refName ?? getState().names.get(a));
     return <a className="d-link" onClick={(e) => { e.stopPropagation(); onFollow(a); }} title={insn.ref}>{name ?? insn.ref}</a>;
   }
   const parts: ReactNode[] = [];
@@ -67,7 +67,7 @@ export function Operands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint)
       const isRef = insn.ref && big(tok) === big(insn.ref);
       if (isTarget || isRef) {
         const a = big(tok);
-        const name = (isTarget ? insn.targetName : insn.refName) ?? getState().names.get(a);
+        const name = shownName((isTarget ? insn.targetName : insn.refName) ?? getState().names.get(a));
         const shown = name ?? (insn.kind === 'call' ? 'sub_' : 'loc_') + a.toString(16);
         parts.push(<a key={k++} className="d-link" onClick={(e) => { e.stopPropagation(); onFollow(a); }} title={tok}>{shown}</a>);
       } else {
@@ -96,6 +96,7 @@ export function DisasmPane() {
   const comments = useStore((s) => s.comments);
   const cveMarks = useStore((s) => s.cveMarks);
   const names = useStore((s) => s.names);
+  const demangle = useStore((s) => s.demangle);
   const lift = useStore((s) => s.lift);
   const session = useStore((s) => s.session);
   const [insns, setInsns] = useState<Insn[]>([]);
@@ -218,7 +219,7 @@ export function DisasmPane() {
     for (const x of insns) if (x.target && (x.kind === 'jump' || x.kind === 'cjump')) jumpTargets.add(x.target);
     insns.forEach((x, idx) => {
       const userName = names.get(big(x.addr));
-      const label = userName ?? x.label;
+      const label = shownName(userName ?? x.label);
       if (funcStarts.has(x.addr) || (userName && idx > 0)) {
         if (out.length) out.push({ t: 'blank' });
         out.push({ t: 'head', addr: x.addr, name: label ?? 'sub_' + big(x.addr).toString(16) });
@@ -232,7 +233,7 @@ export function DisasmPane() {
       if (x.kind === 'ret' || x.kind === 'jump' || x.kind === 'ijump') out.push({ t: 'blank' });
     });
     return out;
-  }, [insns, funcStarts, names]);
+  }, [insns, funcStarts, names, demangle]);
 
   const rowOf = useMemo(() => {
     const m = new Map<string, number>();
@@ -321,7 +322,7 @@ export function DisasmPane() {
   return (
     <div className="pane">
       <div className="pane-header">
-        <span style={{ color: 'var(--func)', fontWeight: 600 }}>{func ? displayName(big(func.addr)) : cursor !== null ? hex(cursor) : ''}</span>
+        <span style={{ color: 'var(--func)', fontWeight: 600 }}>{func ? shownName(displayName(big(func.addr))) : cursor !== null ? hex(cursor) : ''}</span>
         {func && <span style={{ color: 'var(--fg-dim)' }}>{func.addr} – {func.end} · {func.instructions.length} insns</span>}
         <span style={{ flex: 1 }} />
         <label style={{ color: 'var(--fg-dim)' }}><input type="checkbox" checked={showBytes} onChange={(e) => setShowBytes(e.target.checked)} /> bytes</label>

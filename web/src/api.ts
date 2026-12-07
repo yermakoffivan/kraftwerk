@@ -1,6 +1,8 @@
 // Client for kraftwerk-server's JSON API (docs/webui.md). Addresses are hex
 // strings ("0x401000") on the wire and BigInt in the UI.
 
+import { noteDemangled, noteDemangledMap } from './demangle';
+
 export type Hex = string;
 
 export interface Segment { addr: Hex; name: string; size: number; exec: boolean; write: boolean }
@@ -33,6 +35,8 @@ export interface Insn {
   kind: 'other' | 'jump' | 'cjump' | 'call' | 'ret' | 'ijump' | 'icall' | 'invalid' | 'trap' | 'data';
   target?: Hex; targetName?: string; ref?: Hex; refName?: string;
   label?: string; comment?: string;
+  /** Demangled forms of targetName, refName and label (C++ names only). */
+  targetDemangled?: string; refDemangled?: string; labelDemangled?: string;
 }
 export interface TextView { text: string; addrs: string[] }
 export interface Diagnostic { addr: Hex; kind: string; message: string }
@@ -48,6 +52,8 @@ export interface LiftResult {
   /** MBA simplification in this lift (see LiftPipeline.h, MBAStats). */
   mba?: { ran: boolean; candidates: number; simplified: number; rejected: number; llvmSimplified: number; llvmOpaque: number; small: number };
   instructions: number; ops: number; seconds: number;
+  /** Mangled C++ names in the views -> demangled. */
+  demangled?: Record<string, string>;
 }
 export interface ImportInfo { slot: Hex; dll: string; name: string; refs: number; demangled?: string; prototype?: string; source?: string }
 export interface ExportInfo { name: string; addr: Hex; ordinal: number; forwarder?: string; demangled?: string; prototype?: string; source?: string }
@@ -115,6 +121,16 @@ export interface FunctionExtent { addr: Hex; end: Hex; name: string; instruction
 export const hex = (a: bigint) => '0x' + a.toString(16);
 export const big = (h: string) => BigInt(h.startsWith('0x') ? h : '0x' + h);
 
+/** Remembers the demangled names of disassembled instructions. */
+function noteInsns(insns: Insn[]): Insn[] {
+  for (const x of insns) {
+    noteDemangled(x.targetName, x.targetDemangled);
+    noteDemangled(x.refName, x.refDemangled);
+    noteDemangled(x.label, x.labelDemangled);
+  }
+  return insns;
+}
+
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   const r = await fetch(url, {
     method,
@@ -162,24 +178,34 @@ export const api = {
     req<any>('POST', '/api/loader', { args, stopAt, anyway }),
   functions: async () => {
     const rows = await req<[Hex, string, number, number, string?, string[]?][]>('GET', '/api/functions');
-    return rows.map(([addr, name, size, insns, demangled, tags]) => ({
-      addr, name, size, insns,
-      demangled: demangled || undefined,
-      tags: tags && tags.length ? tags : undefined,
-    }));
+    return rows.map(([addr, name, size, insns, demangled, tags]) => {
+      noteDemangled(name, demangled);
+      return {
+        addr, name, size, insns,
+        demangled: demangled || undefined,
+        tags: tags && tags.length ? tags : undefined,
+      };
+    });
   },
   bytes: (addr: bigint, len: number) =>
     req<{ addr: Hex; hex: string }>('GET', `/api/bytes?addr=${hex(addr)}&len=${len}`),
   disasm: (addr: bigint, count: number) =>
-    req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}`),
+    req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}`).then(noteInsns),
   /** Up to `count` items that end at `addr` (scrolling up; at a segment
    *  start, the end of the previous segment). */
   disasmBefore: (addr: bigint, count: number) =>
-    req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}&before=1`),
-  imports: () => req<{ imports: ImportInfo[] }>('GET', '/api/imports').then((r) => r.imports),
-  exports: () => req<{ exports: ExportInfo[] }>('GET', '/api/exports').then((r) => r.exports),
+    req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}&before=1`).then(noteInsns),
+  imports: () => req<{ imports: ImportInfo[] }>('GET', '/api/imports').then((r) => {
+    r.imports.forEach((x) => noteDemangled(x.name, x.demangled));
+    return r.imports;
+  }),
+  exports: () => req<{ exports: ExportInfo[] }>('GET', '/api/exports').then((r) => {
+    r.exports.forEach((x) => noteDemangled(x.name, x.demangled));
+    return r.exports;
+  }),
   cfg: (addr: Hex, resolution?: Resolution) =>
-    resolution ? req<any>('POST', '/api/cfg', { addr, resolution }) : req<any>('GET', `/api/cfg?addr=${addr}`),
+    (resolution ? req<any>('POST', '/api/cfg', { addr, resolution }) : req<any>('GET', `/api/cfg?addr=${addr}`))
+      .then((g) => { (g?.blocks ?? []).forEach((b: any) => noteInsns(b?.insns ?? [])); return g; }),
   functionAt: (addr: bigint) => req<FunctionExtent | null>('GET', `/api/function?addr=${hex(addr)}`),
   xrefs: (addr: bigint) => req<Xref[]>('GET', `/api/xrefs?addr=${hex(addr)}`),
   strings: (filter: string) =>
@@ -191,7 +217,8 @@ export const api = {
   tool: (name: string, args: Record<string, unknown>) =>
     req<{ output: string }>('POST', '/api/agent/tool', { name, arguments: args }).then((r) => r.output),
   lift: (addr: bigint, o: LiftOptions) => req<{ job: string }>('POST', '/api/lift', { addr: hex(addr), ...o }),
-  job: (id: string) => req<LiftResult | { done: false; elapsed: number; phase?: string }>('GET', `/api/jobs/${id}`),
+  job: (id: string) => req<LiftResult | { done: false; elapsed: number; phase?: string }>('GET', `/api/jobs/${id}`)
+    .then((r) => { if (r.done) noteDemangledMap(r.demangled); return r; }),
   cancelJob: (id: string) => req<{ ok: boolean }>('DELETE', `/api/jobs/${id}`),
   /** Lift jobs that ran or run in the background (newest last). */
   jobs: () => req<JobInfo[]>('GET', '/api/jobs'),

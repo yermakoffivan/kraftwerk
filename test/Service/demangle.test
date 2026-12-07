@@ -1,0 +1,9 @@
+# Studio's "demangle" option: the disassembly (here through the one-shot
+# --cfg, the same instruction JSON as /api/disasm) carries the demangled
+# forms of call targets and labels next to the mangled names.
+# RUN: clang++ -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/demangle.cpp -o %t
+# RUN: kraftwerk-server %t --cfg=_Z5twiceRN2ns7CounterEl | %python -m json.tool --sort-keys | FileCheck %s
+# CHECK: "label": "_Z5twiceRN2ns7CounterEl",
+# CHECK-NEXT: "labelDemangled": "twice(ns::Counter&, long)",
+# CHECK: "targetDemangled": "ns::Counter::bump(long)",
+# CHECK-NEXT: "targetName": "_ZN2ns7Counter4bumpEl",

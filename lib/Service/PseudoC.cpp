@@ -1482,6 +1482,27 @@ Expr Printer::Helper(const std::string &name, unsigned w, std::vector<Expr> args
     } else if (name == "abs") {
       body = "static inline " + u + " " + fn + "(" + u + " a) { return (" + s +
              ")a < 0 ? (" + u + ")-a : a; }";
+    } else if (name == "ctlz") {  // w <= 64; the width for 0 (LLVM's non-poison result)
+      const std::string clz = w == 64 ? "__builtin_clzll(a)"
+                                      : "(__builtin_clzll(a) - " + std::to_string(64 - w) + ")";
+      body = "static inline " + u + " " + fn + "(" + u + " a) { return a ? (" + u + ")" + clz +
+             " : " + W + "; }";
+    } else if (name == "cttz") {
+      body = "static inline " + u + " " + fn + "(" + u + " a) { return a ? (" + u +
+             ")__builtin_ctzll(a) : " + W + "; }";
+    } else if (name == "uadd_sat") {
+      body = "static inline " + u + " " + fn + "(" + u + " a, " + u + " b) { " + u +
+             " r = a + b; return r < a ? (" + u + ")-1 : r; }";
+    } else if (name == "usub_sat") {
+      body = "static inline " + u + " " + fn + "(" + u + " a, " + u + " b) { return a > b ? a - b : 0; }";
+    } else if (name == "sadd_sat" || name == "ssub_sat") {
+      const std::string op = name == "sadd_sat" ? "add" : "sub";
+      const std::string smin = "(" + u + ")((" + u + ")1 << " + std::to_string(w - 1) + ")";
+      body = "static inline " + u + " " + fn + "(" + u + " a, " + u + " b) {\n"
+             "    " + s + " r;\n"
+             "    if (__builtin_" + op + "_overflow((" + s + ")a, (" + s + ")b, &r))\n"
+             "        return (" + s + ")a < 0 ? " + smin + " : (" + u + ")(" + smin + " - 1);\n"
+             "    return (" + u + ")r;\n}";
     } else {  // the overflow bits: uadd_ov, sadd_ov, usub_ov, ssub_ov, umul_ov, smul_ov
       const bool sgn = name[0] == 's';
       const std::string op = name.substr(1, 3), t = sgn ? s : u;
@@ -1536,6 +1557,29 @@ Expr Printer::Intrinsic(const llvm::CallBase *c, const llvm::Function *f) {
     case llvm::Intrinsic::smin: return Helper("smin", w, {arg(0), arg(1)});
     case llvm::Intrinsic::smax: return Helper("smax", w, {arg(0), arg(1)});
     case llvm::Intrinsic::abs: return Helper("abs", w, {arg(0)});
+    case llvm::Intrinsic::uadd_sat:
+    case llvm::Intrinsic::usub_sat:
+    case llvm::Intrinsic::sadd_sat:
+    case llvm::Intrinsic::ssub_sat:
+      if (w >= 8 && !UType(w).empty()) {
+        const char *n = id == llvm::Intrinsic::uadd_sat   ? "uadd_sat"
+                        : id == llvm::Intrinsic::usub_sat ? "usub_sat"
+                        : id == llvm::Intrinsic::sadd_sat ? "sadd_sat"
+                                                          : "ssub_sat";
+        return Helper(n, w, {arg(0), arg(1)});
+      }
+      break;
+    case llvm::Intrinsic::ctlz:
+    case llvm::Intrinsic::cttz:
+      if (w >= 8 && w <= 64) {
+        return Helper(id == llvm::Intrinsic::ctlz ? "ctlz" : "cttz", w, {arg(0)});
+      }
+      break;
+    case llvm::Intrinsic::bitreverse:
+      if (w == 8 || w == 16 || w == 32 || w == 64) {
+        return {"__builtin_bitreverse" + std::to_string(w) + "(" + arg(0).s + ")", kPrimary};
+      }
+      break;
     default:
       break;
   }

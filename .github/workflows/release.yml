@@ -178,6 +178,14 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: scripts/build.sh --z3 "$PWD/deps/z3-install" --package --version "$VERSION"
 
+      # The packaged server must lift on every platform (v0.1.0 shipped a macOS
+      # arm64 build that built fine but could not lift anything).
+      - name: Smoke test
+        shell: bash
+        run: |
+          server=$(ls build-release/stage/*/bin/kraftwerk-server build-release/stage/*/bin/kraftwerk-server.exe 2>/dev/null | head -1)
+          scripts/smoke.sh "$server"
+
       # Saved even if the Kraftwerk build failed, so the LLVM build is kept.
       - name: Save LLVM/MLIR
         if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && hashFiles('deps/llvm-install/lib/cmake/mlir/MLIRConfig.cmake') != ''

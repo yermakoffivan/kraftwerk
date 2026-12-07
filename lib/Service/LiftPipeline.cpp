@@ -245,9 +245,10 @@ std::string shapeOf(Value v, int depth) {
 
 //===--- LLVM side -----------------------------------------------------------===//
 
-std::unique_ptr<llvm::TargetMachine> makeTargetMachine() {
+/// The x86-64 target machine every view is generated with; null with the
+/// reason in `err` if the X86 backend is unavailable.
+std::unique_ptr<llvm::TargetMachine> makeTargetMachine(std::string &err) {
   llvm::Triple triple(kTriple);
-  std::string err;
   const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, err);
   if (!target)
     return nullptr;
@@ -3412,7 +3413,9 @@ unsigned retypeFPParams(llvm::Module &m, const std::string &name) {
 void service::initializeLiftPipeline() {
   static std::once_flag once;
   std::call_once(once, [] {
-    // Studio emits x86-64 assembly regardless of the host or input architecture.
+    // The service (Studio, kraftwerk-lift, the patcher, agent tools) always
+    // generates x86-64 code, whatever the host or input architecture: set up
+    // the X86 backend, not the host's.
     LLVMInitializeX86TargetInfo();
     LLVMInitializeX86Target();
     LLVMInitializeX86TargetMC();
@@ -3740,9 +3743,10 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     res.error = "translation to LLVM IR failed: " + diagText;
     return finish();
   }
-  auto tm = makeTargetMachine();
+  std::string tmErr;
+  auto tm = makeTargetMachine(tmErr);
   if (!tm) {
-    res.error = "no x86-64 target machine";
+    res.error = "no x86-64 target machine: " + tmErr;
     return finish();
   }
   prepareModule(*llmod, *tm);
@@ -4230,9 +4234,10 @@ std::string service::compileLLVM(const std::string &ir, unsigned optLevel,
     error = s;
     return "";
   }
-  auto tm = makeTargetMachine();
+  std::string tmErr;
+  auto tm = makeTargetMachine(tmErr);
   if (!tm) {
-    error = "no x86-64 target machine";
+    error = "no x86-64 target machine: " + tmErr;
     return "";
   }
   prepareModule(*m, *tm);

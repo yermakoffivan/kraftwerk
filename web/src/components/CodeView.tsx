@@ -6,7 +6,7 @@ import { useEffect, useRef } from 'react';
 import { EditorState, RangeSetBuilder, StateEffect, StateField, type Extension } from '@codemirror/state';
 import {
   Decoration, type DecorationSet, EditorView, GutterMarker, gutter, keymap,
-  lineNumbers, drawSelection, highlightActiveLine,
+  lineNumbers, drawSelection, highlightActiveLine, WidgetType,
 } from '@codemirror/view';
 import { syntaxHighlighting, foldGutter } from '@codemirror/language';
 import { search, searchKeymap, highlightSelectionMatches } from '@codemirror/search';
@@ -116,8 +116,33 @@ function badgeGutter(lineAddrs: string[], badges: Map<string, LineBadge>): Exten
   });
 }
 
-function funcLinkDecorations(
-  funcLinks: Map<string, bigint>,
+/** A mangled C++ name shown demangled (the document keeps the mangled
+ *  name: copy, search and renames see that). A link if `addr` is set. */
+class DemangledName extends WidgetType {
+  constructor(readonly text: string, readonly mangled: string, readonly addr?: string) { super(); }
+  eq(o: DemangledName) { return o.text === this.text && o.mangled === this.mangled && o.addr === this.addr; }
+  toDOM() {
+    const el = document.createElement('span');
+    el.textContent = this.text;
+    el.className = this.addr ? 'cm-demangled cm-func-link' : 'cm-demangled';
+    el.title = this.addr ? `${this.mangled} (${this.addr}) — click to jump` : this.mangled;
+    if (this.addr) el.setAttribute('data-func-addr', this.addr);
+    return el;
+  }
+  // Clicks reach the editor's handlers (function links, address clicks).
+  ignoreEvent() { return false; }
+}
+
+const isIdStart = (c: string) => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c === '_';
+const isIdChar = (c: string) => isIdStart(c) || (c >= '0' && c <= '9');
+
+/** Function links (`funcLinks`, the C view) and demangled names
+ *  (`demangled`, any view) on identifiers. Without links every identifier
+ *  is a candidate; with links the C rules apply (no strings or preprocessor
+ *  lines; comments get demangled names but no links). */
+function nameDecorations(
+  funcLinks: Map<string, bigint> | undefined,
+  demangled: ReadonlyMap<string, string> | undefined,
   currentFuncAddr?: bigint,
   localVars?: Set<string>,
 ): Extension {
@@ -126,30 +151,43 @@ function funcLinkDecorations(
     for (let ln = 1; ln <= state.doc.lines; ++ln) {
       const line = state.doc.line(ln);
       const t = line.text;
-      if (t.startsWith('#')) continue;
-      // Scan code portion of the line, skipping // comments and string/char literals.
+      if (funcLinks && t.startsWith('#')) continue;
       let i = 0;
       const n = t.length;
+      // In a // comment: names are still demangled, but not linked.
+      let comment = false;
       while (i < n) {
         const ch = t[i];
-        if (ch === '/' && t[i + 1] === '/') break;
-        if (ch === '"' || ch === "'") {
-          const q = ch;
-          ++i;
-          while (i < n && t[i] !== q) {
-            if (t[i] === '\\') ++i;
-            ++i;
+        if (funcLinks && !comment) {
+          // Code: skip string/char literals; a // comment ends the links.
+          if (ch === '/' && t[i + 1] === '/') {
+            comment = true;
+            i += 2;
+            continue;
           }
-          ++i;
+          if (ch === '"' || ch === "'") {
+            const q = ch;
+            ++i;
+            while (i < n && t[i] !== q) {
+              if (t[i] === '\\') ++i;
+              ++i;
+            }
+            ++i;
+            continue;
+          }
+        }
+        if (!isIdStart(ch)) {
+          // Digits that start a number are not an identifier's start.
+          if (ch >= '0' && ch <= '9') while (i < n && isIdChar(t[i])) ++i;
+          else ++i;
           continue;
         }
-        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
-          const start = i;
-          while (i < n && ((t[i] >= 'A' && t[i] <= 'Z') || (t[i] >= 'a' && t[i] <= 'z') ||
-                           (t[i] >= '0' && t[i] <= '9') || t[i] === '_'))
-            ++i;
-          const id = t.slice(start, i);
-          if (localVars?.has(id)) continue;
+        const start = i;
+        while (i < n && isIdChar(t[i])) ++i;
+        const id = t.slice(start, i);
+        const dem = demangled?.get(id);
+        let hexAddr: string | undefined;
+        if (funcLinks && !comment && !localVars?.has(id)) {
           let addr = funcLinks.get(id);
           if (addr === undefined) {
             const sub = /^sub_([0-9a-fA-F]+)$/.exec(id);
@@ -157,31 +195,25 @@ function funcLinkDecorations(
               try { addr = BigInt('0x' + sub[1]); } catch { /* ignore */ }
             }
           }
-          if (addr === undefined) continue;
           // Skip the function's own top-level definition header (unindented line).
-          if (currentFuncAddr !== undefined && addr === currentFuncAddr && !/^\s/.test(t))
-            continue;
-          // Require call syntax `id(` or an unambiguous symbol (`sub_...`, `__imp_...`, or non-indented-less ref).
-          let j = i;
-          while (j < n && (t[j] === ' ' || t[j] === '\t')) ++j;
-          const isCall = t[j] === '(';
-          const isExplicitFunc = /^sub_[0-9a-fA-F]+$/.test(id) || id.startsWith('__imp_');
-          if (!isCall && !isExplicitFunc) continue;
-          const hexAddr = '0x' + addr.toString(16);
-          b.add(
-            line.from + start,
-            line.from + i,
-            Decoration.mark({
-              class: 'cm-func-link',
-              attributes: {
-                'data-func-addr': hexAddr,
-                title: `${id} (${hexAddr}) — click to jump`,
-              },
-            }),
-          );
-          continue;
+          if (addr !== undefined && !(currentFuncAddr !== undefined && addr === currentFuncAddr && !/^\s/.test(t))) {
+            // Require call syntax `id(` or an unambiguous symbol (`sub_...`, `__imp_...`).
+            let j = i;
+            while (j < n && (t[j] === ' ' || t[j] === '\t')) ++j;
+            const isCall = t[j] === '(';
+            const isExplicitFunc = /^sub_[0-9a-fA-F]+$/.test(id) || id.startsWith('__imp_');
+            if (isCall || isExplicitFunc) hexAddr = '0x' + addr.toString(16);
+          }
         }
-        ++i;
+        if (dem) {
+          b.add(line.from + start, line.from + i,
+                Decoration.replace({ widget: new DemangledName(dem, id, hexAddr) }));
+        } else if (hexAddr) {
+          b.add(line.from + start, line.from + i, Decoration.mark({
+            class: 'cm-func-link',
+            attributes: { 'data-func-addr': hexAddr, title: `${id} (${hexAddr}) — click to jump` },
+          }));
+        }
       }
     }
     return b.finish();
@@ -200,6 +232,8 @@ export interface CodeViewProps {
   currentFuncAddr?: bigint;
   /** Parameter / local variable names of the current function (never linked). */
   localVars?: string[];
+  /** Mangled -> demangled names to show instead (with "demangle" on). */
+  demangled?: ReadonlyMap<string, string>;
   /** Jump to a clicked function link. */
   onFuncClick?: (addr: bigint) => void;
   showLineNumbers?: boolean;
@@ -215,7 +249,7 @@ export interface CodeViewProps {
   onCursorLine?: (line: number) => void;
 }
 
-export function CodeView({ text, addrs, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, onFuncClick, showLineNumbers = true, marks, lineBadges, onRenameWord, scrollToLine, onCursorLine }: CodeViewProps) {
+export function CodeView({ text, addrs, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, demangled, onFuncClick, showLineNumbers = true, marks, lineBadges, onRenameWord, scrollToLine, onCursorLine }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
@@ -310,7 +344,9 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, funcLi
       }));
     }
     if (marks?.length) exts.push(markDecorations(marks));
-    if (funcLinks?.size) exts.push(funcLinkDecorations(funcLinks, currentFuncAddr, localVars ? new Set(localVars) : undefined));
+    if (funcLinks?.size || demangled?.size)
+      exts.push(nameDecorations(funcLinks?.size ? funcLinks : undefined, demangled?.size ? demangled : undefined,
+                                currentFuncAddr, localVars ? new Set(localVars) : undefined));
     if (lineBadges?.size && lineAddrs.length) exts.push(badgeGutter(lineAddrs, lineBadges));
     exts.push(foldGutter());
     const v = new EditorView({ state: EditorState.create({ doc: text, extensions: exts }), parent: host.current });
@@ -318,7 +354,7 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, funcLi
     if (highlight) v.dispatch({ effects: setHighlight.of(highlight) });
     return () => { v.destroy(); view.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, addrs, language, showLineNumbers, marks, lineBadges, funcLinks, currentFuncAddr, localVars]);
+  }, [text, addrs, language, showLineNumbers, marks, lineBadges, funcLinks, currentFuncAddr, localVars, demangled]);
 
   useEffect(() => {
     const v = view.current;

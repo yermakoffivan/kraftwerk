@@ -185,6 +185,53 @@ json::Value viewJson(const TextView &v) {
   return json::Object{{"text", v.text}, {"addrs", std::move(addrs)}};
 }
 
+/// Sets `key` to the demangled form of `name` when it is a mangled C++ name
+/// (Studio shows it with "demangle" on). An import's prefix stays:
+/// "__imp_libc++.1.dylib!_ZN..." -> "__imp_libc++.1.dylib!std::...".
+void putDemangled(json::Object &o, llvm::StringRef key, const std::string &name) {
+  size_t cut = name.rfind('!');
+  if (cut == std::string::npos)
+    cut = llvm::StringRef(name).starts_with("__imp_") ? 6 : 0;
+  else
+    ++cut;
+  std::string tail = name.substr(cut);
+  std::string d = llvm::demangle(tail);
+  if (d != tail)
+    o[key] = name.substr(0, cut) + d;
+}
+
+bool isIdentChar(char c) {
+  return llvm::isAlnum(c) || c == '_';
+}
+
+/// The mangled C++ names (Itanium `_Z...`, Mach-O `__Z...`) in a lift's
+/// views, with their demangled forms. Identifiers are split as Studio's
+/// code view splits them, so each key is a token it sees.
+json::Object demangledNames(const json::Object &lift) {
+  json::Object out;
+  for (const char *view : {"mach", "llvm", "llvmOpt", "asm", "pseudoC"}) {
+    const json::Object *v = lift.getObject(view);
+    std::optional<llvm::StringRef> text = v ? v->getString("text") : std::nullopt;
+    if (!text)
+      continue;
+    llvm::StringRef t = *text;
+    for (size_t i = 0; i < t.size();) {
+      if (!isIdentChar(t[i])) {
+        ++i;
+        continue;
+      }
+      size_t j = i;
+      while (j < t.size() && isIdentChar(t[j]))
+        ++j;
+      llvm::StringRef id = t.slice(i, j);
+      i = j;
+      if ((id.starts_with("_Z") || id.starts_with("__Z")) && !out.get(id))
+        putDemangled(out, id, id.str());
+    }
+  }
+  return out;
+}
+
 json::Value insnJson(Session &s, const Insn &in,
                      const std::map<uint64_t, std::string> &comments) {
   static const char *kinds[] = {"other", "jump",  "cjump", "call",
@@ -198,18 +245,24 @@ json::Value insnJson(Session &s, const Insn &in,
   if (in.target) {
     o["target"] = hex(*in.target);
     std::string n = s.nameAt(*in.target);
-    if (!n.empty())
-      o["targetName"] = n;
+    if (!n.empty()) {
+      putDemangled(o, "targetDemangled", n);
+      o["targetName"] = std::move(n);
+    }
   }
   if (in.memRef) {
     o["ref"] = hex(*in.memRef);
     std::string n = s.nameAt(*in.memRef);
-    if (!n.empty())
-      o["refName"] = n;
+    if (!n.empty()) {
+      putDemangled(o, "refDemangled", n);
+      o["refName"] = std::move(n);
+    }
   }
   std::string label = s.nameAt(in.addr);
-  if (!label.empty())
-    o["label"] = label;
+  if (!label.empty()) {
+    putDemangled(o, "labelDemangled", label);
+    o["label"] = std::move(label);
+  }
   auto c = comments.find(in.addr);
   if (c != comments.end()) {
     o["comment"] = c->second;
@@ -3585,12 +3638,19 @@ void addRoutes(httplib::Server &svr) {
       (*pc)["text"] = std::move(text);
       (*pc)["variables"] = std::move(vars);
     };
+    // Mangled names in the views (also for lifts stored before this field).
+    auto withDemangled = [](json::Object &o) {
+      json::Object d = demangledNames(o);
+      if (!d.empty())
+        o["demangled"] = std::move(d);
+    };
     if (!job->stored.empty()) {
       auto v = json::parse(job->stored);
       if (v) {
         if (auto *o = v->getAsObject()) {
           (*o)["cached"] = true;
           withVarNames(*o);
+          withDemangled(*o);
         }
         return sendJson(res, std::move(*v));
       }
@@ -3598,6 +3658,7 @@ void addRoutes(httplib::Server &svr) {
     }
     json::Object o = liftResultJson(*job);
     withVarNames(o);
+    withDemangled(o);
     sendJson(res, std::move(o));
   });
 

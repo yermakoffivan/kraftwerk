@@ -62,3 +62,21 @@
 # ISZERO: *(uint8_t *)rdi == 0 ? rsi : rdx
 # RUN: kraftwerk-server %t.disguise --tool=lift --tool-args='{"addr":"split_sext","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SEXT
 # SEXT: return (uint64_t)(int64_t)(int8_t)*(uint8_t *)rdi - 48;
+
+# Saturating and bit-count intrinsics print as small helpers, not
+# UNSUPPORTED(...): llvm.usub.sat / llvm.uadd.sat from compare-and-select
+# patterns, llvm.ctlz / llvm.cttz (the width for 0) from bsr/bsf code.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/saturate.c -o %t.sat
+# RUN: kraftwerk-server %t.sat --tool=lift --tool-args='{"addr":"sat_sub","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=USUB
+# USUB-NOT: UNSUPPORTED
+# USUB: static inline uint64_t usub_sat64(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
+# USUB: return usub_sat64(rdi, rsi);
+# RUN: kraftwerk-server %t.sat --tool=lift --tool-args='{"addr":"sat_add","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=UADD
+# UADD-NOT: UNSUPPORTED
+# UADD: return uadd_sat64(rdi, rsi);
+# RUN: kraftwerk-server %t.sat --tool=lift --tool-args='{"addr":"trail","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CTTZ
+# CTTZ-NOT: UNSUPPORTED
+# CTTZ: static inline uint64_t cttz64(uint64_t a) { return a ? (uint64_t)__builtin_ctzll(a) : 64; }
+# RUN: kraftwerk-server %t.sat --tool=lift --tool-args='{"addr":"lead32","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CTLZ
+# CTLZ-NOT: UNSUPPORTED
+# CTLZ: static inline uint32_t ctlz32(uint32_t a) { return a ? (uint32_t)(__builtin_clzll(a) - 32) : 32; }

@@ -6,8 +6,7 @@ import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, big, hex, streamAgent } from '../api';
 import {
   getState, navigate, refreshAnnotations, refreshFunctions, setState, useStore,
-  type AgentItem, type ChatMessage, clearLiftCache, displayName, refreshSummaries, pollNaming, reloadLift,
-} from '../store';
+  type AgentItem, type ChatMessage, clearLiftCache, displayName, refreshSummaries, pollNaming, reloadLift, shownName } from '../store';
 import { dexContext, openMethod, refreshDexAnnotations, symLabel } from './DexPanes';
 import { gotoLine, jsContext, refreshJsView } from './JsPanes';
 import { refreshWasmFunctions, wasmContext } from './WasmPanes';
@@ -196,6 +195,7 @@ export function AgentPane() {
   const busy = useStore((s) => s.agentBusy);
   const agent = useStore((s) => s.agent);
   const func = useStore((s) => s.func);
+  useStore((s) => s.demangle); // names shown demangled
   const session = useStore((s) => s.session);
   const naming = useStore((s) => s.naming);
   const [text, setText] = useState('');
@@ -306,7 +306,7 @@ export function AgentPane() {
           }}
         />
         <div className="row">
-          <span className="grow">Context: {func ? <Fragment>{displayName(big(func.addr))} ({func.addr})</Fragment> : 'none'}</span>
+          <span className="grow">Context: {func ? <Fragment>{shownName(displayName(big(func.addr)))} ({func.addr})</Fragment> : 'none'}</span>
           {busy ? <button className="btn" onClick={stopAgent}>Stop</button>
                 : <button className="btn primary" disabled={!text.trim() || !session} onClick={send}>Send</button>}
         </div>

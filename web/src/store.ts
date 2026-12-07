@@ -7,6 +7,7 @@ import {
   type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
   type CveResult,
 } from './api';
+import { demangledOf } from './demangle';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
 import { loadJsSession, refreshJsView } from './components/JsPanes';
 import { loadWasmSession } from './components/WasmPanes';
@@ -104,6 +105,8 @@ export interface State {
   lift: LiftState | null;
   outputTab: 'c' | 'mach' | 'llvm' | 'llvmOpt' | 'asm' | 'diag';
   theme: ThemeName;
+  /** Show C++ names demangled in every view (remembered per browser). */
+  demangle: boolean;
   /** The last CVE check (CVE pane), its evidence by instruction address and
    *  the diff pop-up a marker opened. */
   cve: CveResult | null;
@@ -141,6 +144,10 @@ const savedLiftOptions = (() => {
   return null;
 })();
 
+const savedDemangle = (() => {
+  try { return localStorage.getItem('kw.functions.demangle') === '1'; } catch { return false; }
+})();
+
 let state: State = {
   session: null,
   functions: [],
@@ -156,6 +163,7 @@ let state: State = {
   lift: null,
   outputTab: 'c',
   theme: savedTheme,
+  demangle: savedDemangle,
   cve: null,
   cveMarks: new Map(),
   cveDiff: null,
@@ -499,6 +507,19 @@ export async function renameVariable(func: bigint, from: string, to: string): Pr
 export async function comment(addr: bigint, text: string) {
   await api.annotate(addr, { comment: text });
   await refreshAnnotations();
+}
+
+export function setDemangle(on: boolean) {
+  setState({ demangle: on });
+  try { localStorage.setItem('kw.functions.demangle', on ? '1' : '0'); } catch { /* private mode */ }
+}
+
+/** `name` as shown: demangled when "demangle" is on and it is a C++ name. */
+export function shownName(name: string): string;
+export function shownName(name: string | undefined | null): string | undefined;
+export function shownName(name: string | undefined | null): string | undefined {
+  if (!name) return name ?? undefined;
+  return (state.demangle && demangledOf(name)) || name;
 }
 
 export function displayName(addr: bigint): string {

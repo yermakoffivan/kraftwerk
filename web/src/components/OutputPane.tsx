@@ -4,7 +4,7 @@
 import { useMemo } from 'react';
 import { big, hex, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
-import { cancelLift, liftCurrent, navigate, openFunction, setLiftOptions, setState, setStatus, useStore, displayName, type State } from '../store';
+import { cancelLift, liftCurrent, navigate, openFunction, setLiftOptions, setState, setStatus, useStore, displayName, type State, shownName } from '../store';
 import { CodeView, type LineBadge } from './CodeView';
 import { bubbleKind, bubbleTitle, openCveDiff } from './CveBubble';
 
@@ -68,6 +68,12 @@ export function OutputPane() {
   const functions = useStore((s) => s.functions);
   const names = useStore((s) => s.names);
   const cveMarks = useStore((s) => s.cveMarks);
+  const demangle = useStore((s) => s.demangle);
+  // Mangled C++ names in this lift's views, shown demangled.
+  const demangled = useMemo(() => {
+    const d = lift?.result?.demangled;
+    return demangle && d ? new Map(Object.entries(d)) : undefined;
+  }, [demangle, lift?.result]);
   const cveId = useStore((s) => s.cve?.id ?? 'CVE');
   const funcLinks = useMemo(() => {
     const m = new Map<string, bigint>();
@@ -129,13 +135,13 @@ export function OutputPane() {
     body = (
       <div className="empty">
         Press <span className="kbd">F5</span> or <button className="btn small" onClick={() => liftCurrent()}>Lift</button> to lift{' '}
-        {func ? displayName(big(func.addr)) : 'the function at the cursor'}.
+        {func ? shownName(displayName(big(func.addr))) : 'the function at the cursor'}.
       </div>
     );
   else if (lift.running)
     body = (
       <div className="progress">
-        <div className="spinner" /> Lifting {displayName(lift.addr)}… {lift.elapsed.toFixed(1)}s {lift.phase && <span>({lift.phase})</span>}
+        <div className="spinner" /> Lifting {shownName(displayName(lift.addr))}… {lift.elapsed.toFixed(1)}s {lift.phase && <span>({lift.phase})</span>}
         <button className="btn small" onClick={cancelLift}>Cancel</button>
       </div>
     );
@@ -188,6 +194,7 @@ export function OutputPane() {
                   funcLinks={tab === 'c' ? funcLinks : undefined}
                   currentFuncAddr={lift?.addr}
                   localVars={tab === 'c' ? r.pseudoC?.variables : undefined}
+                  demangled={demangled}
                   onFuncClick={tab === 'c' ? (a) => openFunction(a) : undefined}
                   lineBadges={cveBadges}
                   onRenameWord={tab === 'c' && lift ? (word) => {
@@ -212,7 +219,7 @@ export function OutputPane() {
           ))}
         </div>
         <span style={{ flex: 1 }} />
-        {r && r.ok && <span style={{ color: 'var(--fg-dim)', fontSize: 12 }}>{displayName(lift!.addr)} · {r.instructions} insns · {r.seconds.toFixed(2)}s</span>}
+        {r && r.ok && <span style={{ color: 'var(--fg-dim)', fontSize: 12 }}>{shownName(displayName(lift!.addr))} · {r.instructions} insns · {r.seconds.toFixed(2)}s</span>}
         {r && r.ok && lift?.options && <span className="lift-opts" title="The options this result was lifted with">{optionsText(lift.options)}</span>}
       </div>
       <div className="pane-body">{body}</div>

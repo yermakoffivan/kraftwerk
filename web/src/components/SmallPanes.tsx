@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, big, hex, type Xref } from '../api';
-import { navigate, useStore, displayName } from '../store';
+import { navigate, useStore, displayName, shownName } from '../store';
 import { VirtualList } from './VirtualList';
 
 export function StringsPane() {
@@ -46,6 +46,7 @@ export function StringsPane() {
 export function XrefsPane() {
   const target = useStore((s) => s.xrefsFor);
   const func = useStore((s) => s.func);
+  useStore((s) => s.demangle); // names shown demangled
   const [rows, setRows] = useState<Xref[]>([]);
   const addr = target ?? (func ? big(func.addr) : null);
 
@@ -57,7 +58,7 @@ export function XrefsPane() {
   return (
     <div className="pane">
       <div className="pane-header" style={{ color: 'var(--fg-dim)' }}>
-        {addr !== null ? <>References to <b style={{ color: 'var(--func)' }}>{displayName(addr)}</b> ({hex(addr)}) · {rows.length}</> : 'Press x in the disassembly'}
+        {addr !== null ? <>References to <b style={{ color: 'var(--func)' }}>{shownName(displayName(addr))}</b> ({hex(addr)}) · {rows.length}</> : 'Press x in the disassembly'}
       </div>
       <div className="pane-body mono">
         <VirtualList count={rows.length} render={(i, style) => {

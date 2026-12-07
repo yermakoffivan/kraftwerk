@@ -7,7 +7,7 @@
 
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { api, big, hex, type Insn, type Resolution } from '../api';
-import { displayName, navigate, useStore } from '../store';
+import { displayName, navigate, shownName, useStore } from '../store';
 import { Operands } from './DisasmPane';
 import { CveBubble } from './CveBubble';
 import { type EdgeKind, type Laid, type LayoutBlock } from './graphLayout';
@@ -94,6 +94,7 @@ interface GraphBlockProps {
 
 const GraphBlock = memo(function GraphBlock({ n, b, isCur, dim, cursorHex, comments, lifted }: GraphBlockProps) {
   const cveMarks = useStore((s) => s.cveMarks);
+  useStore((s) => s.demangle); // names in the operands
   const badge = b.unreached ? 'dead code' : b.unresolved ? 'unresolved jump'
     : b.decided === 'proven' ? 'opaque predicate' : b.decided === 'constant' ? 'constant branch'
     : b.term === 'ijump' && b.succs.length ? (b.succs.length > 1 ? `jump table · ${b.succs.length}` : 'computed jump') : '';
@@ -101,7 +102,7 @@ const GraphBlock = memo(function GraphBlock({ n, b, isCur, dim, cursorHex, comme
     <foreignObject x={n.x} y={n.y} width={n.w} height={n.h}>
       <div className={'gnode mono' + (isCur ? ' current' : '') + (dim ? ' dim' : '') + (b.unreached ? ' unreached' : '') + (b.unresolved ? ' unresolved' : '')}>
         <div className="ghead">
-          {b.insns[0]?.label ?? 'loc_' + big(b.addr).toString(16)}
+          {shownName(b.insns[0]?.label) ?? 'loc_' + big(b.addr).toString(16)}
           {badge && <span className={'gbadge' + (b.unresolved ? ' bad' : b.unreached ? ' dead' : '')}>{badge}</span>}
         </div>
         {b.insns.map((x) => {
@@ -131,6 +132,7 @@ export function GraphPane() {
   const annotationsVersion = useStore((s) => s.annotationsVersion);
   const comments = useStore((s) => s.comments);
   const lift = useStore((s) => s.lift);
+  useStore((s) => s.demangle); // the function name in the header
   const [cfg, setCfg] = useState<Cfg | null>(null);
   const [error, setError] = useState('');
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
@@ -274,7 +276,7 @@ export function GraphPane() {
   return (
     <div className="pane">
       <div className="pane-header">
-        <span style={{ color: 'var(--func)', fontWeight: 600 }}>{displayName(big(cfg.addr))}</span>
+        <span style={{ color: 'var(--func)', fontWeight: 600 }}>{shownName(displayName(big(cfg.addr)))}</span>
         <span style={{ color: 'var(--fg-dim)' }}>{cfg.blocks.length} blocks{cfg.truncated ? ' (truncated)' : ''}{liftCovers && !cfg.resolved ? ' · dimmed: not in the lift' : ''}</span>
         {summary && <span className="graph-summary" title="From the last resolved lift of this function">{summary}</span>}
         <span style={{ flex: 1 }} />

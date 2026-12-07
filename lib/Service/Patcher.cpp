@@ -615,10 +615,9 @@ unsigned lowerWideDivisions(llvm::Module &m) {
   return done;
 }
 
-std::unique_ptr<llvm::TargetMachine> patchTargetMachine() {
+std::unique_ptr<llvm::TargetMachine> patchTargetMachine(std::string &err) {
   initializeLiftPipeline();
   llvm::Triple triple(kTriple);
-  std::string err;
   const llvm::Target *t = llvm::TargetRegistry::lookupTarget(triple, err);
   if (!t)
     return nullptr;
@@ -949,9 +948,10 @@ bool buildModule(Session &session, const PatchOptions &opts, uint64_t base,
   out.mod = translateModuleToLLVMIR(*module, *out.ctx, "kraftwerk-patch");
   if (!out.mod)
     return error = "translation to LLVM IR failed: " + diag, false;
-  out.tm = patchTargetMachine();
+  std::string tmErr;
+  out.tm = patchTargetMachine(tmErr);
   if (!out.tm)
-    return error = "no x86-64 target", false;
+    return error = "no x86-64 target machine: " + tmErr, false;
   llvm::Module &m = *out.mod;
   m.setTargetTriple(llvm::Triple(kTriple));
   m.setDataLayout(out.tm->createDataLayout());

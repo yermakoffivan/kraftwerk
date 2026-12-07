@@ -2,8 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, big, hex, type RecentFile } from '../api';
 import {
   clearLiftCache, comment, getState, loadSession, navigate, refreshFunctions, rename,
-  setState, setStatus, useStore, displayName, pollNaming, renameVariable,
-} from '../store';
+  setState, setStatus, useStore, displayName, pollNaming, renameVariable, shownName } from '../store';
 
 function Modal({ title, children, onClose }: { title: string; children: React.ReactNode; onClose: () => void }) {
   return (
@@ -127,7 +126,7 @@ function VarDialog({ func, word }: { func: bigint; word: string }) {
   return (
     <Modal title={`Rename variable ${word}`} onClose={close}>
       <input type="text" autoFocus value={v} onFocus={(e) => e.target.select()} onChange={(e) => setV(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') ok(); }} />
-      <div className="hint">A parameter or local of {displayName(func)}; empty restores the lifter's name. Saved in the project.</div>
+      <div className="hint">A parameter or local of {shownName(displayName(func))}; empty restores the lifter's name. Saved in the project.</div>
       {err && <div className="error-box">{err}</div>}
       <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" onClick={ok}>OK</button></div>
     </Modal>

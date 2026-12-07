@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { big } from '../api';
-import { argText, openFunction, setState, useStore } from '../store';
+import { argText, openFunction, setDemangle, setState, useStore } from '../store';
 import { VirtualList } from './VirtualList';
 
 type Sort = 'addr' | 'name' | 'size' | 'args';
@@ -43,14 +43,9 @@ export function FunctionsPane() {
   const summaries = useStore((s) => s.summaries);
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<Sort>('addr');
-  // Show C++ names demangled (remembered per browser).
-  const [demangle, setDemangle] = useState(() => {
-    try { return localStorage.getItem('kw.functions.demangle') === '1'; } catch { return false; }
-  });
-  const toggleDemangle = (on: boolean) => {
-    setDemangle(on);
-    try { localStorage.setItem('kw.functions.demangle', on ? '1' : '0'); } catch { /* private mode */ }
-  };
+  // Show C++ names demangled, here and in every other view.
+  const demangle = useStore((s) => s.demangle);
+  const toggleDemangle = setDemangle;
   const shown = (f: { name: string; demangled?: string }) => (demangle && f.demangled) || f.name;
 
   const taggedCount = useMemo(
@@ -86,7 +81,7 @@ export function FunctionsPane() {
           <option value="size">by size</option>
           <option value="args">by arguments</option>
         </select>
-        <label style={{ color: 'var(--fg-dim)' }} title="Show C++ names demangled">
+        <label style={{ color: 'var(--fg-dim)' }} title="Show C++ names demangled in all views">
           <input type="checkbox" checked={demangle} onChange={(e) => toggleDemangle(e.target.checked)} /> demangle
         </label>
       </div>

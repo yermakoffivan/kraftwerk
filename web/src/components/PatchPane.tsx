@@ -4,13 +4,14 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { api, big, hex, type PatchResult } from '../api';
-import { displayName, getState, navigate, setStatus, useStore } from '../store';
+import { displayName, getState, navigate, setStatus, useStore, shownName } from '../store';
 
 interface Saved { functions: string[]; wipe: boolean; verify: boolean; gapKB: number }
 
 export function PatchPane() {
   const session = useStore((s) => s.session);
   const func = useStore((s) => s.func);
+  useStore((s) => s.demangle); // names shown demangled
   const names = useStore((s) => s.names);
   const [cfg, setCfg] = useState<Saved>({ functions: [], wipe: false, verify: true, gapKB: 256 });
   const [running, setRunning] = useState(false);
@@ -127,7 +128,7 @@ export function PatchPane() {
               return (
                 <tr key={a} className={cls}>
                   <td><a className="addr-link" onClick={() => navigate(big(a))}>{a.replace(/^0x/, '')}</a></td>
-                  <td className="pname">{names.get(big(a)) ?? displayName(big(a))}</td>
+                  <td className="pname">{shownName(names.get(big(a)) ?? displayName(big(a)))}</td>
                   <td className="pstatus" title={r ? `${r.status}\n${r.verification}` : ''}>{r ? r.status + (r.wiped ? ', wiped' : '') : ''}</td>
                   <td className="pver" title={r?.verification}>{r?.verification}</td>
                   <td><button className="btn small ghost" onClick={() => remove(a)} title="Remove">✕</button></td>

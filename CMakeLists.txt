@@ -39,6 +39,16 @@ endif()
 
 include(cmake/Dependencies.cmake)
 
+# The service always generates x86-64 code and decodes AArch64 itself, on
+# any host: both backends are required.
+foreach(target X86 AArch64)
+  if (NOT "${target}" IN_LIST LLVM_TARGETS_TO_BUILD)
+    message(FATAL_ERROR "Kraftwerk needs an LLVM built with the ${target} target "
+      "(LLVM_TARGETS_TO_BUILD=${LLVM_TARGETS_TO_BUILD}); rebuild LLVM with "
+      "-DLLVM_TARGETS_TO_BUILD=\"X86;AArch64;ARM\"")
+  endif()
+endforeach()
+
 # ARMv7 needs an LLVM built with the ARM target.
 if ("ARM" IN_LIST LLVM_TARGETS_TO_BUILD)
   set(KRAFTWERK_HAVE_ARM ON)
@@ -56,7 +66,7 @@ add_subdirectory(test)
 # Release layout (cmake --install): bin/ with the user-facing tools,
 # share/kraftwerk/web with the Studio frontend (build it first: npm run build
 # in web/). The server finds the frontend there relative to its executable.
-install(TARGETS kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-js kraftwerk-wasm
+install(TARGETS kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-java kraftwerk-js kraftwerk-wasm
         RUNTIME DESTINATION bin COMPONENT kraftwerk)
 install(DIRECTORY ${KRAFTWERK_SOURCE_DIR}/web/dist/
         DESTINATION share/kraftwerk/web COMPONENT kraftwerk OPTIONAL)
