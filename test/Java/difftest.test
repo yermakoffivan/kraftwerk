@@ -1,0 +1,16 @@
+# Differential test: kraftwerk-java lifts JVM bytecode from a JAR directly
+# into jir -> JNI C, compiled and checked on 40 methods x 100 random/edge
+# inputs against the original bytecode running on the host JVM (results,
+# exception classes, receiver/static fields, and array mutations).
+# REQUIRES: jvm
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Ops.java
+# RUN: jar cf %t/ops.jar -C %t/cls .
+# RUN: %python %jvm-difftest --classes %t/cls --dex %t/ops.jar --kraftwerk-dex kraftwerk-java --trials 100 2>/dev/null | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-DAG: PASS 100  LOps;->arrayData()I
+# CHECK-DAG: PASS 100  LOps;->multi(II){{\[\[}}I
+# CHECK-DAG: PASS 100  LOps;->nestedTry(Ljava/lang/String;I)Ljava/lang/String;
+# CHECK-DAG: PASS 100  LOps;->stringSwitch(Ljava/lang/String;)I
+# CHECK-DAG: PASS 100  LOps;->throwNull(I)Ljava/lang/String;
+# CHECK: passed 40, failed 0

@@ -8,6 +8,9 @@
 #include "llvm/IR/Module.h"
 #include "kraftwerk/Target/Dalvik/DexImport.h"
 #include "kraftwerk/Target/Dalvik/Program.h"
+#include "kraftwerk/Jvm/Bytecode.h"
+#include "kraftwerk/Jvm/JarLoader.h"
+#include "kraftwerk/Target/Jvm/JvmProgram.h"
 
 #include "mlir/IR/MLIRContext.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -30,6 +33,8 @@ bool DexSession::looksLikeDex(const std::string &path) {
   llvm::ArrayRef<uint8_t> d(reinterpret_cast<const uint8_t *>((*buf)->getBufferStart()), (*buf)->getBufferSize());
   if (DexFile::hasDexMagic(d))
     return true;
+  if (jvm::ClassFile::hasClassMagic(d))
+    return true;
   if (!ZipArchive::hasZipMagic(d))
     return false;
   auto z = ZipArchive::open(std::vector<uint8_t>(d.begin(), d.end()));
@@ -37,7 +42,12 @@ bool DexSession::looksLikeDex(const std::string &path) {
     llvm::consumeError(z.takeError());
     return false;
   }
-  return z->find("classes.dex") != nullptr;
+  if (z->find("classes.dex") != nullptr)
+    return true;
+  for (const ZipArchive::Entry &e : z->entries())
+    if (llvm::StringRef(e.name).ends_with(".class"))
+      return true;
+  return false;
 }
 
 llvm::Expected<std::unique_ptr<DexSession>> DexSession::open(const std::string &path) {
@@ -45,6 +55,28 @@ llvm::Expected<std::unique_ptr<DexSession>> DexSession::open(const std::string &
   s->filePath = path;
   s->ctx = std::make_unique<mlir::MLIRContext>();
   s->ctx->disableMultithreading();
+  if (jvm::looksLikeJava(path)) {
+    auto jp = jvm::JvmProgram::open(path, *s->ctx);
+    if (!jp)
+      return jp.takeError();
+    s->jvmProg = std::move(*jp);
+    for (const jvm::LoadedClass &lc : s->jvmProg->classes()) {
+      const jvm::ClassFile &cf = *lc.cls;
+      ClassInfo ci;
+      ci.descriptor = cf.descriptor();
+      ci.access = cf.access;
+      if (!cf.superClass.empty())
+        ci.super = jvm::internalToDescriptor(cf.superClass);
+      ci.source = cf.sourceFile;
+      for (const jvm::FieldInfo &f : cf.fields)
+        ci.fields.push_back({f.name, f.descriptor});
+      for (const jvm::MethodInfo &m : cf.methods)
+        ci.methods.push_back({m.name, m.descriptor, m.access, m.code.has_value()});
+      s->classList.push_back(std::move(ci));
+    }
+    s->openDatabase();
+    return std::move(s);
+  }
   auto p = DexProgram::open(path, *s->ctx);
   if (!p)
     return p.takeError();
@@ -235,10 +267,16 @@ void DexSession::setExtra(const std::string &key, const std::string &json) {
 }
 
 std::string DexSession::format() const {
+  if (jvmProg)
+    return jvmProg->isJar() ? "JAR" : "CLASS";
   return prog->files().size() == 1 && prog->files()[0].entryName.empty() ? "DEX" : "APK";
 }
 
-unsigned DexSession::dexFiles() const { return unsigned(prog->files().size()); }
+unsigned DexSession::dexFiles() const {
+  if (jvmProg)
+    return 1;
+  return unsigned(prog->files().size());
+}
 
 unsigned DexSession::methodCount() const {
   unsigned n = 0;
@@ -254,12 +292,92 @@ DexSession::View DexSession::view(const std::string &sym, const std::string &kin
   if (it != cache.end())
     return it->second;
   View v;
+  llvm::raw_string_ostream os(v.text);
+  if (jvmProg) {
+    jvm::JvmProgram::MethodRef mr = jvmProg->method(sym);
+    if (!mr.cls || !mr.method) {
+      v.error = "no such method: " + sym;
+      return v;
+    }
+    if (kind == "smali" || kind == "bytecode" || kind == "dex") {
+      os << jvm::printMethodBytecode(*mr.cls, *mr.method);
+    } else if (kind == "java" || kind == "jir" || kind == "jni" || kind == "llvm" || kind == "llvm-opt") {
+      if (!mr.method->code) {
+        v.error = "the method has no code (abstract or native)";
+      } else {
+        mlir::OwningOpRef<mlir::ModuleOp> out = mlir::ModuleOp::create(mlir::UnknownLoc::get(ctx.get()));
+        std::string err;
+        DeobfuscateStats ds;
+        if (!jvmProg->lifted(sym, &err)) {
+          v.error = err;
+        } else if (failed(jvmProg->liftInto({sym}, *out, deobfuscate, err, &ds))) {
+          v.error = err;
+        } else {
+          if (deobfuscate)
+            v.stats = std::to_string(ds.strings) + " strings decrypted, " + std::to_string(ds.threaded) +
+                      " jumps threaded, " + std::to_string(ds.predicates) + " opaque predicates, " +
+                      std::to_string(ds.mbaSimplified) + " MBA simplifications, " + std::to_string(ds.reflective) +
+                      " reflective calls resolved";
+          if (kind == "jir") {
+            out->print(os);
+          } else if (kind == "llvm" || kind == "llvm-opt") {
+            llvm::LLVMContext llctx;
+            std::unique_ptr<llvm::Module> mod;
+            std::string e2;
+            if (failed(jir::translateToLLVMIR(*out, llctx, mod, e2))) {
+              v.error = e2;
+            } else {
+              std::string ir;
+              llvm::raw_string_ostream irs(ir);
+              mod->print(irs, nullptr);
+              irs.flush();
+              if (kind == "llvm") {
+                os << ir;
+              } else {
+                std::string optIR, e3;
+                service::compileLLVM(ir, 2, e3, &optIR);
+                if (optIR.empty())
+                  v.error = e3.empty() ? "optimization failed" : e3;
+                else
+                  os << optIR;
+              }
+            }
+          } else if (kind == "jni") {
+            std::string e2;
+            if (failed(jir::printJNIC(*out, os, e2)))
+              v.error = e2;
+          } else {
+            llvm::StringMap<std::string> names;
+            std::string comment;
+            {
+              std::lock_guard<std::mutex> ga(annMu);
+              for (auto &[k, n] : userNames)
+                names[k] = n;
+              if (auto c = userComments.find(sym); c != userComments.end())
+                comment = c->second;
+            }
+            if (!comment.empty())
+              for (llvm::StringRef l : llvm::split(comment, '\n'))
+                os << "// " << l << "\n";
+            for (auto f : out->getOps<mlir::func::FuncOp>())
+              jir::printPseudoJava(f, os, names.empty() ? nullptr : &names,
+                                   /*markDecrypted=*/deobfuscate);
+          }
+        }
+      }
+    } else {
+      v.error = "unknown view " + kind;
+    }
+    os.flush();
+    markDecrypted(v, kind);
+    cache[key] = v;
+    return v;
+  }
   MethodOp m = prog->method(sym);
   if (!m) {
     v.error = "no such method: " + sym;
     return v;
   }
-  llvm::raw_string_ostream os(v.text);
   if (kind == "dex") {
     m->print(os);
   } else if (kind == "smali") {
@@ -403,6 +521,50 @@ void DexSession::buildIndex() {
   if (indexed)
     return;
   indexed = true;
+  if (jvmProg) {
+    for (const jvm::LoadedClass &lc : jvmProg->classes()) {
+      const jvm::ClassFile &cf = *lc.cls;
+      for (const jvm::MethodInfo &m : cf.methods) {
+        if (!m.code)
+          continue;
+        std::string owner = cf.descriptor() + "->" + m.name + m.descriptor;
+        auto decoded = jvm::decodeBytecode(m.code->code);
+        if (!decoded) {
+          llvm::consumeError(decoded.takeError());
+          continue;
+        }
+        for (const jvm::JvmInsn &ins : *decoded) {
+          uint8_t op = ins.opcode;
+          if (op == 0x12 || op == 0x13 || op == 0x14) {
+            const jvm::CpEntry *e = cf.cpAt(static_cast<uint16_t>(ins.imm));
+            if (e && e->tag == jvm::CpTag::String)
+              stringList.push_back({owner, ins.pc, "string", cf.cpUtf8(e->idx1)});
+            else if (e && e->tag == jvm::CpTag::Class) {
+              std::string d = cf.cpClassDescriptor(static_cast<uint16_t>(ins.imm));
+              refIndex.insert({d, {owner, ins.pc, "type", d}});
+            }
+          } else if (op >= 0xB2 && op <= 0xB5) {
+            std::string o, n, d;
+            if (cf.cpMemberRef(static_cast<uint16_t>(ins.imm), o, n, d)) {
+              std::string r = jvm::internalToDescriptor(o) + "->" + n + ":" + d;
+              refIndex.insert({r, {owner, ins.pc, "field", r}});
+            }
+          } else if (op >= 0xB6 && op <= 0xB9) {
+            std::string o, n, d;
+            if (cf.cpMemberRef(static_cast<uint16_t>(ins.imm), o, n, d)) {
+              std::string r = jvm::internalToDescriptor(o) + "->" + n + d;
+              refIndex.insert({r, {owner, ins.pc, "invoke", r}});
+            }
+          } else if (op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1 || op == 0xC5) {
+            std::string d = cf.cpClassDescriptor(static_cast<uint16_t>(ins.imm));
+            if (!d.empty())
+              refIndex.insert({d, {owner, ins.pc, "type", d}});
+          }
+        }
+      }
+    }
+    return;
+  }
   for (auto cls : prog->dexModule().getOps<ClassOp>())
     for (auto m : cls.getBody().getOps<MethodOp>()) {
       std::string owner = (cls.getName() + "->" + m.getName() + m.getProto()).str();
@@ -438,6 +600,27 @@ std::vector<DexSession::Ref> DexSession::xrefs(const std::string &ref) {
 std::vector<std::string> DexSession::callees(const std::string &sym) {
   std::lock_guard<std::mutex> g(mu);
   std::vector<std::string> out;
+  if (jvmProg) {
+    jvm::JvmProgram::MethodRef mr = jvmProg->method(sym);
+    if (!mr.cls || !mr.method || !mr.method->code)
+      return out;
+    auto decoded = jvm::decodeBytecode(mr.method->code->code);
+    if (!decoded) {
+      llvm::consumeError(decoded.takeError());
+      return out;
+    }
+    for (const jvm::JvmInsn &ins : *decoded) {
+      if (ins.opcode >= 0xB6 && ins.opcode <= 0xB9) {
+        std::string o, n, d;
+        if (mr.cls->cpMemberRef(static_cast<uint16_t>(ins.imm), o, n, d)) {
+          std::string r = jvm::internalToDescriptor(o) + "->" + n + d;
+          if (std::find(out.begin(), out.end(), r) == out.end())
+            out.push_back(std::move(r));
+        }
+      }
+    }
+    return out;
+  }
   MethodOp m = prog->method(sym);
   if (!m)
     return out;

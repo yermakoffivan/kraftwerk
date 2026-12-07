@@ -8,5 +8,6 @@ if(KRAFTWERK_HAVE_UNICORN AND NOT WIN32) # fork-based, runs Unicorn
 endif()
 add_subdirectory(kraftwerk-server)
 add_subdirectory(kraftwerk-dex)
+add_subdirectory(kraftwerk-java)
 add_subdirectory(kraftwerk-js)
 add_subdirectory(kraftwerk-wasm)

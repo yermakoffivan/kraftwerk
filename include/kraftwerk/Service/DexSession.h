@@ -28,6 +28,9 @@ namespace kraftwerk {
 namespace dex {
 class DexProgram;
 }
+namespace jvm {
+class JvmProgram;
+}
 
 class DexSession {
 public:
@@ -107,6 +110,7 @@ private:
   std::string filePath;
   std::unique_ptr<mlir::MLIRContext> ctx;
   std::unique_ptr<dex::DexProgram> prog;
+  std::unique_ptr<jvm::JvmProgram> jvmProg;
   std::vector<ClassInfo> classList;
   std::map<std::string, View> cache;
   bool indexed = false;

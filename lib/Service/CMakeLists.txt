@@ -50,6 +50,8 @@ add_mlir_library(KraftwerkService
   KraftwerkBPF
   ${KRAFTWERK_ARM_LIB}
   KraftwerkDalvik
+  KraftwerkJvm
+  KraftwerkJvmTarget
   KraftwerkJIRToC
   KraftwerkJS
   KraftwerkJSDeobfuscate

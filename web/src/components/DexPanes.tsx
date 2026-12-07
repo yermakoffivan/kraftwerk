@@ -50,6 +50,7 @@ export const dexApi = {
 type Tab = 'java' | 'smali' | 'jir' | 'jni' | 'llvm' | 'llvm-opt' | 'dex';
 interface DexState {
   classes: DexClass[];
+  format: string;
   sym: string | null;
   tab: Tab;
   deobf: boolean;
@@ -64,7 +65,7 @@ interface DexState {
 }
 
 let ds: DexState = {
-  classes: [], sym: null, tab: 'java',
+  classes: [], format: '', sym: null, tab: 'java',
   deobf: (() => { try { return localStorage.getItem('kw.dex.deobf') === '1'; } catch { return false; } })(),
   history: [], status: '', names: {}, comments: {}, rev: 0, dialog: null,
 };
@@ -90,8 +91,8 @@ export function symLabel(sym: string) {
   return `${c}.${m}`;
 }
 
-export async function loadDexSession(name: string) {
-  setDex({ classes: [], sym: null, history: [], names: {}, comments: {}, status: `Loading ${name}…` });
+export async function loadDexSession(name: string, format = '') {
+  setDex({ classes: [], format, sym: null, history: [], names: {}, comments: {}, status: `Loading ${name}…` });
   refreshDexAnnotations();
   const classes = await dexApi.classes();
   const methods = classes.reduce((n, c) => n + c.methods.length, 0);
@@ -212,6 +213,8 @@ function CodePane() {
   const tab = useDex((s) => s.tab);
   const deobf = useDex((s) => s.deobf);
   const rev = useDex((s) => s.rev);
+  const fmt = useDex((s) => s.format);
+  const isJava = fmt === 'CLASS' || fmt === 'JAR';
   useDex((s) => s.names);
   const [view, setView] = useState<DexView | null>(null);
   const [busy, setBusy] = useState(false);
@@ -227,16 +230,19 @@ function CodePane() {
       .finally(() => { if (id === req.current) setBusy(false); });
   }, [sym, tab, deobf, rev]);
 
-  // Strings that were encrypted in the DEX (decrypted by the deobfuscator).
+  // Strings that were encrypted in the DEX/JAR (decrypted by the deobfuscator).
   const marks = useMemo(() => (view?.decrypted ?? []).map((m) => ({
     line: m.line, col: m.col, len: m.len, className: 'cm-decrypted',
-    title: `decrypted string: encrypted in the DEX, decrypted by ${m.method}`,
+    title: `decrypted string: decrypted by ${m.method}`,
   })), [view]);
   const lang = tab === 'java' || tab === 'jni' ? cLanguage : tab === 'smali' ? asmLanguage : tab.startsWith('llvm') ? llvmLanguage : mlirLanguage;
+  const visibleTabs = isJava
+    ? TABS.filter((t) => t.id !== 'dex').map((t) => (t.id === 'smali' ? { ...t, label: 'Bytecode' } : t))
+    : TABS;
   return (
     <div className="pane">
       <div className="pane-header tabs">
-        {TABS.map((t) => (
+        {visibleTabs.map((t) => (
           <button key={t.id} className={'tab' + (tab === t.id ? ' active' : '')} onClick={() => setDex({ tab: t.id })}>{t.label}</button>
         ))}
         <label style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 }}

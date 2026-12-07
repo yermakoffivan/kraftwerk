@@ -240,8 +240,9 @@ export async function loadSession(session: SessionInfo | null) {
        (state.liftOptions.abi === 'ebpf') !== (session.abi === 'ebpf')))
     setLiftOptions({ abi: '' });
   if (session.kind === 'dex') {
-    await loadDexSession(session.name);
-    setStatus(`${session.name}: ${session.classes} classes, ${session.methods} methods in ${session.dexFiles} DEX file(s)`);
+    await loadDexSession(session.name, session.format);
+    const unit = session.format === 'JAR' ? 'JAR' : session.format === 'CLASS' ? 'class file' : `${session.dexFiles} DEX file(s)`;
+    setStatus(`${session.name}: ${session.classes} classes, ${session.methods} methods in ${unit}`);
     // The agent conversation is saved in the project database like a binary's.
     try {
       const saved = await api.getExtra('agent');

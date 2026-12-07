@@ -6,32 +6,39 @@
 
 <p align="center">
   An MLIR-based lifter and deobfuscator for obfuscated code.<br>
-  x86-64 · i386 · AArch64 · ARMv7 · Android DEX · JavaScript · WebAssembly<br>
-  ELF · PE · Mach-O (macOS, iOS) · APK / DEX · JS / HTML · Wasm
+  x86-64 · i386 · AArch64 · ARMv7 · eBPF · Android DEX · Java (JVM) · JavaScript · WebAssembly<br>
+  ELF · PE · Mach-O (macOS, iOS) · eBPF ELF · APK / DEX · JAR / .class · JS / HTML · Wasm
 </p>
 
 ---
 
-Kraftwerk lifts machine code, Dalvik bytecode, JavaScript and WebAssembly into
-MLIR, simplifies it there, and gives you LLVM IR, pseudo C, Java or deobfuscated
-JavaScript back. It is built for code that does not want to be read:
-computed jumps, opaque predicates, mixed boolean-arithmetic (MBA), encrypted
-strings, flattened control flow and virtual-machine protection.
+Kraftwerk lifts machine code (x86-64, i386, AArch64, ARMv7, eBPF), Dalvik and
+JVM bytecode, JavaScript and WebAssembly into MLIR, simplifies it there, and
+gives you LLVM IR, pseudo C, Java or deobfuscated JavaScript back. It is built
+for code that does not want to be read: computed jumps, opaque predicates,
+mixed boolean-arithmetic (MBA), encrypted strings, flattened control flow and
+virtual-machine protection.
 
 - **Exact lifting.** Registers are SSA values from the first instruction;
   flags are lazy; memory is an explicit token chain. Semantics are
-  differentially tested against Unicorn, real hardware and Node/V8 WebAssembly.
+  differentially tested against Unicorn, real hardware, HotSpot JVM and
+  Node/V8 WebAssembly.
 - **Deobfuscation that proves what it does.** Jump tables and computed jumps
   are resolved exactly (unresolved edges stay visible), MBA expressions are
-  simplified with [SiMBA++](https://github.com/pgarba/SiMBA-) and proven equivalent, DEX strings are decrypted
-  and flattened methods un-flattened, JavaScript is deobfuscated in a
-  sandboxed evaluator and MLIR pipeline (string arrays including base64/RC4,
-  proxy objects, control-flow unflattening, `eval`/`Function`/JSFuck
-  unpacking, anti-debug/self-defending guards, embedded `.wasm` extraction,
-  and int32 MBA / Z3 opaque predicates), and WebAssembly modules are lifted
-  through a `wasm` dialect with shadow-stack promotion, `br_table` unflattening,
-  constant data-segment folding, sandboxed `start`/constructor execution and
-  SiMBA++/Z3 simplification.
+  simplified with [SiMBA++](https://github.com/pgarba/SiMBA-) and proven
+  equivalent, eBPF programs (RFC 9669 v1–v4, little- and big-endian,
+  relocatable `ET_REL` ELF) recover BTF struct layouts and Linux kernel helper
+  signatures, Android DEX and Java `.class` / `.jar` archives decrypt strings,
+  un-flatten control flow and simplify MBA through a shared `jir` pipeline,
+  JavaScript is deobfuscated in a sandboxed evaluator and MLIR pipeline
+  (string arrays including base64/RC4, proxy objects, control-flow
+  unflattening, `eval`/`Function`/JSFuck unpacking, anti-debug/self-defending
+  guards, embedded `.wasm` extraction, and int32 MBA / Z3 opaque predicates),
+  and WebAssembly modules (core, Fixed-Width & Relaxed SIMD, Threads/Atomics,
+  Exception Handling, Typed Function Refs, WasmGC and bulk memory/table ops)
+  are lifted through a `wasm` dialect with shadow-stack promotion, `br_table`
+  unflattening, constant data-segment folding, sandboxed `start`/constructor
+  execution and SiMBA++/Z3 simplification.
 - **VM devirtualization**: a native, JavaScript or WebAssembly function that
   runs an interpreter over constant bytecode is evaluated through it; the
   recovered program is kept in the IR as a `vm` dialect.
@@ -77,6 +84,13 @@ kraftwerk-server path/to/binary --tool=lift \
 
 # Lift an Android app's classes to Java, deobfuscated
 kraftwerk-dex --emit=java --deobfuscate app.apk
+
+# Lift Java .class / .jar bytecode to Java, deobfuscated
+kraftwerk-java --emit=java --deobfuscate app.jar
+
+# Lift an eBPF object (.o) with BTF structs and kernel helper names
+kraftwerk-server prog.o --tool=lift \
+  --tool-args='{"addr":"xdp_counter","view":"c","abi":"ebpf"}'
 
 # Deobfuscate JavaScript (or inline <script> blocks in HTML)
 kraftwerk-js --deobfuscate obfuscated.js
@@ -274,6 +288,58 @@ uint32_t vm_table(uint32_t a0, uint32_t a1) {
 }
 ```
 
+### Java (`.class` / `.jar`)
+
+`test/Inputs/java/Sample.java` compiles an XOR-encrypted string helper
+(`greet`) and an MBA addition (`mbaAdd`) with `javac`. `kraftwerk-java` lifts
+JVM bytecode directly to `jir` and runs the shared deobfuscation pipeline:
+
+```sh
+kraftwerk-java --deobfuscate --emit=java --class='LSample;' --method=greet sample.jar
+kraftwerk-java --deobfuscate --emit=java --class='LSample;' --method=mbaAdd sample.jar
+```
+
+```java
+public static String greet(String who) {
+    return "kraft" + ":" + who;
+}
+
+public static int mbaAdd(int x, int y) {
+    return x + y;
+}
+```
+
+### eBPF
+
+`test/Inputs/bpf/ebpf.c` compiles an XDP packet counter (`clang --target=bpf
+-mcpu=v4 -O2 -g`). Kraftwerk parses the relocatable `ET_REL` object, recovers
+struct fields and prototypes from `.BTF`, and names the 211 Linux kernel BPF
+helpers automatically:
+
+```sh
+kraftwerk-server ebpf.o --tool=lift --tool-args='{"addr":"xdp_counter","view":"c","abi":"ebpf"}'
+```
+
+```c
+int xdp_counter(struct xdp_md *ctx) {
+    uint8_t stack[65536];
+    uint32_t t2;
+    uint64_t t1, ret, ret_2, ret_3;
+    t1 = stack + 0xffbc;
+    *(uint32_t *)t1 = ctx->ingress_ifindex;
+    ret = bpf_map_lookup_elem(0x12000, t1);
+    if (ret == 0) {
+        t2 = 1;
+    } else {
+        ret_2 = mix_hash((uint64_t)(ctx->data_end - ctx->data), *(uint64_t *)ret);
+        *(uint64_t *)ret = *(uint64_t *)ret + ret_2;
+        bpf_trace_printk(0x13000, 0xa, ret_2);
+        t2 = 2;
+    }
+    return t2;
+}
+```
+
 ### More from the command line
 
 ```sh
@@ -281,9 +347,11 @@ kraftwerk-lift app --list-functions                      # function starts
 kraftwerk-lift app --func=0x401130 -O                    # the mach dialect, cleaned up
 kraftwerk-lift app --func=main --resolve --abi=sysv --emit=llvm
 kraftwerk-lift app --func=main --resolve --mba --abi=win64 --emit=llvm
+kraftwerk-lift ebpf.o --func=xdp_counter --abi=ebpf --emit=llvm
 kraftwerk-lift --hex "48 8d 04 37 c3" --abi=sysv         # raw bytes
 kraftwerk-lift app --survey --resolve                    # what does not lift yet
 kraftwerk-dex --emit=smali|jir|jni|llvm app.apk          # other DEX views
+kraftwerk-java --emit=bytecode|jir|jni|llvm app.jar      # other Java views
 kraftwerk-js --deobfuscate --emit=jsir-ssa|vmir|libraries app.js
 kraftwerk-js --deobfuscate --extract-wasm=out/ bundle.js # unpack embedded .wasm
 kraftwerk-wasm --deobfuscate --run-start --emit=wat|ir|vmir|c|strings|libraries app.wasm
@@ -305,23 +373,30 @@ scripts.
 `kraftwerk-server BINARY` starts a local server on `127.0.0.1:8765` and
 serves the UI; nothing leaves your machine.
 
-- Functions, strings, imports and exports; linear disassembly, graph and hex
-  views with rename (`n`, also variables and parameters in the pseudo C),
-  comment (`;`), xrefs (`x`) and back/forward.
+- Functions (with automatic feature tags: `aes`, `sha256`, `sha512`, `rc4`,
+  `tea`, `crc32`, `crypto`, `VM`, `obf`, `simd`, `syscall`, `anti-dbg`),
+  strings, imports and exports; linear disassembly, graph and hex views with
+  rename (`n`, also variables and parameters in the pseudo C), comment (`;`),
+  xrefs (`x`), clickable callee navigation in pseudo C, and back/forward.
 - Output tabs for pseudo C, `mach`, LLVM IR, optimized LLVM IR, recompiled
   assembly and diagnostics, synced to the listing.
-- Lift options in the toolbar: ABI, resolve, MBA, devirtualize.
+- Lift options in the toolbar: ABI (including `ebpf`), resolve, MBA,
+  devirtualize; relocatable eBPF ELF objects (`.o`) recover `.BTF` struct
+  fields and kernel helper names automatically.
 - Background lifts (Jobs), a project database next to the binary
   (`BINARY.kraftwerk.db`) with names, comments and stored lifts.
-- APKs and DEX files with Java, smali, `jir` and JNI C views and a
+- Android APKs / DEX files and Java `.class` / `.jar` / `.war` archives with
+  Java, smali / JVM bytecode, `jir`, JNI C and LLVM IR views and a
   deobfuscate switch.
 - JavaScript and HTML files (`.js`, `.mjs`, `.cjs`, `.html`) with formatted
   and deobfuscated views, `js` IR, functions and decoded strings panes,
   scope-checked renaming (`n`), comments (`;`), sandboxed expression
   evaluation and bundle/library fingerprinting.
-- WebAssembly modules (`.wasm`) with functions, WAT disassembly, pseudo C /
-  `wasm` IR / LLVM IR views, deobfuscation, MBA, `start`/constructor
-  emulation, VM devirtualization, strings and toolchain/crypto fingerprints.
+- WebAssembly modules (`.wasm`, including Fixed-Width/Relaxed SIMD,
+  Threads/Atomics and Exception Handling) with functions, WAT disassembly,
+  pseudo C / `wasm` IR / LLVM IR views, deobfuscation, MBA,
+  `start`/constructor emulation, VM devirtualization, strings and
+  toolchain/crypto fingerprints.
 - An agent pane that talks to a local OpenAI-compatible endpoint (for
   example `llama-server` on `127.0.0.1:8080`) and uses the lifter's tools
   itself: it lifts, disassembles, searches and renames (functions, and the
@@ -371,15 +446,15 @@ build/bin/kraftwerk-difftest app --abi=sysv --resolve --func=foo:ptr,small
 ## How it works
 
 ```
-  binary / APK / JS · HTML / Wasm
-       │  decode / parse (Zydis, LLVM MC, own DEX / ES2024 / Wasm readers)
+  binary · eBPF / APK · JAR · .class / JS · HTML / Wasm
+       │  decode / parse (Zydis, LLVM MC, own eBPF / DEX / JVM / ES2024 / Wasm readers)
        ▼
-  mach / dex / js / wasm   SSA values, lazy flags, explicit memory / environments
+  mach / dex · jvm / js / wasm   SSA values, lazy flags, explicit memory / environments
        │  resolve indirect jumps (iterate lift + simplify), stack promotion,
        │  calling conventions, string decoding, unflattening, MBA (SiMBA++),
        │  devirtualization (vm)
        ▼
-  arith / cf / jir / js    plain MLIR, simplified by the standard passes
+  arith / cf / jir / js          plain MLIR, simplified by the standard passes
        │
        ▼
   LLVM IR / JS  ──►  pseudo C · Java · deobfuscated JS · recompiled assembly

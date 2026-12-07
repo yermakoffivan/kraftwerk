@@ -11,7 +11,7 @@ export interface SessionInfo {
   kind?: 'dex' | 'js' | 'wasm';
   module?: boolean; lines?: number;
   dexFiles?: number; classes?: number; methods?: number;
-  path: string; name: string; format: 'PE' | 'ELF' | 'Mach-O' | 'DEX' | 'APK' | 'JavaScript' | 'WebAssembly'; abi: string;
+  path: string; name: string; format: 'PE' | 'ELF' | 'Mach-O' | 'DEX' | 'APK' | 'JAR' | 'CLASS' | 'JavaScript' | 'WebAssembly'; abi: string;
   /** What the loader wants the user to know (fat slice taken, encrypted text). */
   notes?: string[];
   entry: Hex; base: Hex; functions: number; imports: number;

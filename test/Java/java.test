@@ -1,0 +1,85 @@
+# Java (.class and .jar) decoding, javap-style bytecode, JIR lifting,
+# deobfuscation (string decryption + MBA), Pseudo-Java, JNI C, LLVM IR,
+# and Studio agent tools via kraftwerk-server.
+# REQUIRES: jvm
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac -g -d %t/cls %S/../Inputs/java/Sample.java
+# RUN: jar cf %t/sample.jar -C %t/cls Sample.class
+
+# Class/method listing on both loose .class and .jar.
+# RUN: kraftwerk-java %t/cls/Sample.class | FileCheck %s --check-prefix=LIST
+# RUN: kraftwerk-java %t/sample.jar | FileCheck %s --check-prefix=LIST
+# LIST: LSample; extends Ljava/lang/Object;
+# LIST-DAG: bump(I)I
+# LIST-DAG: greet(Ljava/lang/String;)Ljava/lang/String;
+# LIST-DAG: mbaAdd(II)I
+# LIST-DAG: safeDiv(II)I
+# LIST-DAG: makeAdder(I)Ljava/util/function/IntUnaryOperator;
+# LIST-DAG: allocGrid(II){{\[\[}}I
+
+# javap-style bytecode disassembly with exception table and invokedynamic comments.
+# RUN: kraftwerk-java %t/cls/Sample.class --method=safeDiv --emit=bytecode | FileCheck %s --check-prefix=BC1
+# BC1: public static safeDiv(II)I
+# BC1: idiv
+# BC1: Exception table:
+# BC1: java/lang/ArithmeticException
+
+# RUN: kraftwerk-java %t/cls/Sample.class --method=makeAdder --emit=bytecode | FileCheck %s --check-prefix=BC2
+# BC2: invokedynamic
+# BC2: LambdaMetafactory
+
+# Pseudo-Java lifting (debug param names, try/catch, switches, lambda, multianewarray, instanceof/cast).
+# RUN: kraftwerk-java %t/sample.jar --method=safeDiv --method=classify --method=denseSwitch --method=makeAdder --method=allocGrid --method=checkObj --method=wideMix --emit=java | FileCheck %s --check-prefix=JAVA
+# JAVA: public static long wideMix(long a, long b, double d) {
+# JAVA: public static int safeDiv(int a, int b) {
+# JAVA: try {
+# JAVA: catch (ArithmeticException
+# JAVA: return -1;
+# JAVA: public static int classify(int x) {
+# JAVA: switch (x) {
+# JAVA: case 200:
+# JAVA: public static int denseSwitch(int x) {
+# JAVA: switch (x) {
+# JAVA: public static IntUnaryOperator makeAdder(int k) {
+# JAVA: Sample::lambda$makeAdder$0
+# JAVA: public static int[][] allocGrid(int r, int c) {
+# JAVA: Array.newInstance(
+# JAVA: public static int checkObj(Object o) {
+# JAVA: instanceof String
+
+# Deobfuscation on JAR: decrypts "kraft" and simplifies MBA (x^y)+2*(x&y) -> x+y.
+# RUN: kraftwerk-java %t/sample.jar --method=greet --method=mbaAdd --deobfuscate --emit=java | FileCheck %s --check-prefix=DEOBF
+# DEOBF: public static String greet(String who) {
+# DEOBF: return "kraft" + ":" + who;
+# DEOBF: public static int mbaAdd(int x, int y) {
+# DEOBF: return x + y;
+
+# LLVM IR & JNI C output.
+# RUN: kraftwerk-java %t/sample.jar --method=mbaAdd --deobfuscate --emit=llvm | FileCheck %s --check-prefix=LLVM
+# LLVM: define i32 @"LSample;->mbaAdd(II)I"(i32 %0, i32 %1)
+# LLVM: add i32 %0, %1
+# RUN: kraftwerk-java %t/sample.jar --method=mbaAdd --emit=jni --difftest-dispatch | FileCheck %s --check-prefix=JNI
+# JNI: #include <jni.h>
+# JNI: JNIEXPORT
+
+# 0xCAFEBABE Mach-O universal binary header (nfat_arch=2) must NOT be parsed as a Java classfile.
+# RUN: %python -c 'import sys; open(sys.argv[1],"wb").write(b"\xca\xfe\xba\xbe\x00\x00\x00\x02\x00\x00\x00\x00")' %t/fat.macho
+# RUN: not kraftwerk-java %t/fat.macho 2>&1 | FileCheck %s --check-prefix=FAT
+# FAT: not a Java .class or .jar file
+
+# kraftwerk-server Studio tools on JAR (classes, view_method, bytecode, xrefs, strings, rename).
+# RUN: kraftwerk-server %t/sample.jar --tool=list_classes | FileCheck %s --check-prefix=SRV1
+# SRV1: LSample; extends Ljava/lang/Object;
+# RUN: kraftwerk-server %t/sample.jar --tool=view_method --tool-args='{"method":"LSample;->greet","deobfuscate":true}' | FileCheck %s --check-prefix=SRV2
+# SRV2: ; 1 strings decrypted
+# SRV2: return "kraft" + ":" + who;
+# RUN: kraftwerk-server %t/sample.jar --tool=view_method --tool-args='{"method":"LSample;->safeDiv","view":"smali"}' | FileCheck %s --check-prefix=SRV3
+# SRV3: idiv
+# SRV3: Exception table:
+# RUN: kraftwerk-server %t/sample.jar --tool=xrefs --tool-args='{"ref":"LSample;->dec([II)Ljava/lang/String;"}' | FileCheck %s --check-prefix=SRV4
+# SRV4: LSample;->greet(Ljava/lang/String;)Ljava/lang/String;
+# RUN: rm -f %t/sample.jar.kraftwerk.db*
+# RUN: kraftwerk-server %t/sample.jar --tool=rename --tool-args='{"sym":"LSample;->dec","name":"decryptXor"}' | FileCheck %s --check-prefix=SRV5
+# SRV5: renamed LSample;->dec([II)Ljava/lang/String; to decryptXor
+# RUN: kraftwerk-server %t/sample.jar --tool=view_method --tool-args='{"method":"LSample;->greet"}' | FileCheck %s --check-prefix=SRV6
+# SRV6: Sample.decryptXor(

@@ -1,5 +1,6 @@
 add_subdirectory(Dialect)
 add_subdirectory(Dex)
+add_subdirectory(Jvm)
 add_subdirectory(JS)
 add_subdirectory(Wasm)
 add_subdirectory(Conversion)
