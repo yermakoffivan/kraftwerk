@@ -1,4 +1,5 @@
 set(LLVM_LINK_COMPONENTS Core Support Demangle Passes AsmParser TransformUtils Target Object DebugInfoDWARF
+  DebugInfoPDB DebugInfoCodeView DebugInfoMSF
   X86CodeGen X86Desc X86Info X86AsmParser)
 
 set(KRAFTWERK_SERVICE_MBA)
@@ -57,6 +58,8 @@ add_mlir_library(KraftwerkService
   SelfContainedC.cpp
   CDecl.cpp
   SessionTypes.cpp
+  SessionDebug.cpp
+  DebugInfo/Locate.cpp
   TypeLibrary.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c
   Session.cpp

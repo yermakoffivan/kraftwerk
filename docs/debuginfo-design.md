@@ -1,8 +1,9 @@
 # Debug info: PDB and DWARF (plan)
 
-Status: planned (2026-12-07), not started. Written to be implemented in a
-fresh session: read `docs/HANDOVER.md`, then `docs/types-design.md`
-(Phase 7: overlays, applied types), then this.
+Status: phase 1 done (2026-12-07); phases 2-6 open. Read
+`docs/HANDOVER.md`, then `docs/types-design.md` (Phase 7: overlays, applied
+types), then this. What was built differs from the plan below in a few
+places; see "Phase 1 as built".
 
 ## Goal
 
@@ -380,6 +381,56 @@ to load it. An explicit request by the user through the agent is fine.
    disassembly comments and `file:line` in the pseudo C gutter; optimized
    locals (`S_DEFRANGE`, location lists); `.dwo` / `.dwp`; symbol server
    and debuginfod downloads (opt-in); Mach-O dSYM if not done in phase 1.
+
+## Phase 1 as built (2026-12-07)
+
+- `include/kraftwerk/Service/DebugInfo.h`, `lib/Service/DebugInfo/Locate.cpp`:
+  `locateDebugInfo(path, LocateOptions)` → `DebugLocation` (kind, the RSDS
+  record or build id / debuglink + CRC / UUID, `inBinary`, every
+  candidate looked at with `exists`, `matches` and a `note`, the first
+  match, `identity()`), `checkDebugFile` for one file, `pdbStoreKey`.
+- **Deviation:** the locator reads the file itself (llvm::object) instead
+  of a `BinaryImage::pdbReference()`; it runs once on open and BinaryImage
+  stays as it was. For a universal Mach-O file a dSYM matches if any
+  slice's UUID does.
+- PDB match: GUID from the PDB info stream, age from the DBI stream (the
+  info stream's can be ahead), through `pdb::NativeSession`. Candidates:
+  the record's path (skipped when it is a Windows drive path), its file
+  name beside the binary, `<stem>.pdb`, then the symbol stores
+  (`--symbol-store`, `_NT_SYMBOL_PATH`'s local directories).
+- DWARF debug files: build id compare when both have one, else the
+  debuglink CRC32; a match also needs `.debug_info` in the file. Order:
+  build id under the debug dirs (`--debug-dir`, `/usr/lib/debug`), the
+  debuginfod client cache, then the debuglink places.
+- `DebugTypes.cpp` (the CVE matcher) uses the locator.
+- `Session`: `setDebugOptions` (process-wide, from the server's flags),
+  `debugLocation`, `debugState` (`none`, `off`, `available`, `missing`,
+  `declined`), `declineDebugInfo` (extra `debug_info`
+  `{"state":"declined"}`), `relocateDebugInfo(file)`
+  (`lib/Service/SessionDebug.cpp`).
+- Server flags: `--debug-info=auto|ask|off`, `--pdb`, `--debug-file`,
+  `--debug-dir` and `--symbol-store` (repeatable), and
+  `--no-system-debug-paths` (tests: no `/usr/lib/debug`, debuginfod cache
+  or `_NT_SYMBOL_PATH`).
+- API: `sessionJson.debugInfo` and `GET /api/debuginfo`
+  (`{kind, state, found: [{path, exists, matches, note}], source, name,
+  path, guid, age | inBinary, buildId, debugLink, uuid, identity}`);
+  `GET /api/debuginfo?path=FILE` checks one file; `POST
+  /api/debuginfo/decline`; `POST /api/debuginfo/load` answers 501 until
+  phase 2.
+- Agent tool `debug_info` (status text; `path` checks a file).
+- Studio: `DebugInfoDialog.tsx` (summary, where it looked, Choose file +
+  Check, Not now; Load disabled), opened on load for a PE whose PDB is
+  `available` or `missing`, from the status bar entry ("PDB: not
+  loaded", "DWARF: not found"), the toolbar's "Debug info…" and
+  `?dialog=debuginfo`.
+- Tests: `test/Service/debuginfo-locate.test` (PE: record, GUID against
+  llvm-pdbutil, another build's PDB, `--pdb`, `/pdbaltpath` beside the
+  binary, a symbol store; ELF: in the file, debuglink, build id under
+  `--debug-dir`, CRC without build id, another build, none) and
+  `debuginfo-macho.test` (dSYM by UUID; needs `dsymutil`, a new lit
+  feature). Input: `test/Inputs/debuginfo.c` (`-DVARIANT` makes another
+  build).
 
 ## Open points to settle while implementing
 

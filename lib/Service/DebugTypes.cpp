@@ -1,6 +1,7 @@
 //===- DebugTypes.cpp - Struct layouts from debug info ---------------------===//
 
 #include "kraftwerk/Service/DebugTypes.h"
+#include "kraftwerk/Service/DebugInfo.h"
 
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/DebugInfo/DWARF/DWARFContext.h"
@@ -52,33 +53,6 @@ DWARFDie definition(DWARFContext &ctx, DWARFDie t) {
   return t;
 }
 
-std::unique_ptr<MemoryBuffer> debugFileFor(const object::ObjectFile &obj, std::string &where) {
-  // A separate debug file by build id (local only).
-  auto *elf = dyn_cast<object::ELFObjectFileBase>(&obj);
-  if (!elf)
-    return nullptr;
-  for (const object::SectionRef &sec : obj.sections()) {
-    auto name = sec.getName();
-    if (!name || *name != ".note.gnu.build-id")
-      continue;
-    auto data = sec.getContents();
-    if (!data || data->size() < 16)
-      continue;
-    // namesz, descsz, type, "GNU\0", desc
-    uint32_t namesz = support::endian::read32le(data->data());
-    uint32_t descsz = support::endian::read32le(data->data() + 4);
-    size_t off = 12 + ((namesz + 3) & ~3u);
-    if (off + descsz > data->size() || descsz < 2)
-      continue;
-    std::string hex = toHex(StringRef(data->data() + off, descsz), /*LowerCase=*/true);
-    std::string path = "/usr/lib/debug/.build-id/" + hex.substr(0, 2) + "/" + hex.substr(2) + ".debug";
-    if (auto buf = MemoryBuffer::getFile(path)) {
-      where = path;
-      return std::move(*buf);
-    }
-  }
-  return nullptr;
-}
 } // namespace
 
 std::optional<FieldLayout> service::fieldLayout(StringRef binaryPath, StringRef function,
@@ -104,20 +78,26 @@ std::optional<FieldLayout> service::fieldLayout(StringRef binaryPath, StringRef 
     if (auto n = sec.getName(); n && (*n == ".debug_info" || *n == "__debug_info"))
       hasDebug = true;
   if (!hasDebug) {
-    std::string file;
-    debugBuf = debugFileFor(*src, file);
+    // A separate debug file that belongs to the binary (build id,
+    // debuglink; local only), as the session's debug info finds it.
+    DebugLocation loc = locateDebugInfo(binaryPath);
+    if (loc.kind == DebugLocation::Kind::Dwarf && loc.found && !loc.inBinary) {
+      if (auto b = MemoryBuffer::getFile(*loc.found, false, false))
+        debugBuf = std::move(*b);
+    }
     if (debugBuf) {
       auto d = object::ObjectFile::createObjectFile(debugBuf->getMemBufferRef());
       if (d) {
         debugObj = std::move(*d);
         src = debugObj.get();
-        where = "DWARF (debug file " + file + ")";
+        where = "DWARF (debug file " + *loc.found + ")";
         hasDebug = true;
       } else {
         consumeError(d.takeError());
       }
     }
   }
+
   if (!hasDebug) {
     why = "no debug info (no DWARF in the binary or a local debug file)";
     return std::nullopt;

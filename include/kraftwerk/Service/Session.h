@@ -12,6 +12,7 @@
 
 #include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Service/CDecl.h"
+#include "kraftwerk/Service/DebugInfo.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Service/CallSummary.h"
 #include "kraftwerk/Service/Disassembler.h"
@@ -198,6 +199,35 @@ private:
   void rebuildUserTypes();
   std::string userLibrary; // registered overlay name (empty: none)
   mutable std::mutex typesMu;
+
+public:
+  //===--- Debug info (docs/debuginfo-design.md) ------------------------===//
+  /// How sessions opened from now on treat debug info (kraftwerk-server
+  /// --debug-info, --pdb / --debug-file, --debug-dir, --symbol-store).
+  enum class DebugMode { Auto, Ask, Off };
+  struct DebugOptions {
+    DebugMode mode = DebugMode::Ask;
+    LocateOptions locate;
+  };
+  static void setDebugOptions(const DebugOptions &o);
+  static DebugOptions debugOptions();
+  /// Where the binary's debug info is (looked up on open, again on
+  /// relocateDebugInfo).
+  DebugLocation debugLocation() const;
+  /// "none" (the binary names no debug info), "off" (--debug-info=off),
+  /// "available" (a matching file was found), "missing" (none found),
+  /// "declined" (the user said not now; kept in the project), "loaded".
+  std::string debugState() const;
+  /// The user's "not now", kept in the project database (extra
+  /// "debug_info"); no further prompts for this project.
+  void declineDebugInfo();
+  /// Looks again, with `file` as the only candidate when not empty.
+  DebugLocation relocateDebugInfo(const std::string &file = "");
+
+private:
+  void locateDebug();
+  DebugLocation debugLoc;
+  mutable std::mutex debugMu;
 
 public:
   //===--- Indexes ------------------------------------------------------===//

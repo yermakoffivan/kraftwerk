@@ -20,6 +20,20 @@ export interface SessionInfo {
   snapshot?: boolean;
   segments: Segment[];
   loader: null | { stopReason: string; stoppedAt: Hex; apiCalls: number; slots: number };
+  /** Debug info (docs/debuginfo-design.md): the PDB a PE names, or DWARF. */
+  debugInfo?: DebugInfo;
+}
+export interface DebugCandidate { path: string; exists: boolean; matches: boolean; note?: string }
+export interface DebugInfo {
+  kind: 'pdb' | 'dwarf' | 'none';
+  state: 'available' | 'missing' | 'loaded' | 'declined' | 'none' | 'off';
+  /** Every file looked at, in order. */
+  found: DebugCandidate[];
+  /** The first matching file. */
+  source?: string;
+  name?: string; path?: string; guid?: string; age?: number;
+  inBinary?: boolean; buildId?: string; debugLink?: string; uuid?: string;
+  identity: string;
 }
 export interface AgentConfig {
   endpoint: string; model: string; temperature: number; maxSteps: number;
@@ -220,6 +234,9 @@ export const api = {
     req<TypeSearch>('GET', `/api/types?filter=${encodeURIComponent(filter)}&kind=${kind}&library=${encodeURIComponent(library)}`),
   /** The project's user types: its C declarations and applied types. */
   userTypes: () => req<UserTypes>('GET', '/api/types/user'),
+  debugInfo: () => req<DebugInfo>('GET', '/api/debuginfo'),
+  checkDebugFile: (path: string) => req<DebugCandidate>('GET', '/api/debuginfo?path=' + encodeURIComponent(path)),
+  declineDebugInfo: () => req<DebugInfo>('POST', '/api/debuginfo/decline'),
   setUserTypes: (text: string) =>
     req<{ declared: string[]; errors: { line: number; message: string }[]; library: string }>('POST', '/api/types/user', { text }),
   /** key: func:ADDR | global:ADDR | local:FUNC:OFFSET; an empty decl removes. */

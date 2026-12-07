@@ -139,6 +139,9 @@ export function Toolbar() {
         ? <button className="btn" onClick={cancelAnalysis} title="Cancel the analysis">Analyzing {analysis.done}/{analysis.total}…</button>
         : <button className="btn" disabled={!session} onClick={(e) => startAnalysis(e.shiftKey)}
                   title="Lift every function bottom-up over the call graph, in parallel, and record argument counts and return values (Shift: redo all)">Analyze all</button>}
+      {session && !session.kind &&
+        <button className="btn" onClick={() => setState({ dialog: { kind: 'debugInfo' } })}
+                title="PDB or DWARF: where it is, load or unload it">Debug info…</button>}
       <span style={{ flex: 1 }} />
       <select value="" title="Show a window (reopens closed ones)"
               onChange={(e) => { const v = e.target.value; if (v === '__reset') resetLayout(); else if (v) showPane(v); }}>

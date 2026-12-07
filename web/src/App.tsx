@@ -1,7 +1,7 @@
 import { COPYRIGHT } from './components/Logo';
 import { useEffect, useRef } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
-import { api, big, hex } from './api';
+import { api, big, hex, type DebugInfo } from './api';
 import {
   setDemangle, THEMES, type ThemeName, runCveCheck, applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis, openFunction, setLiftOptions, shownName } from './store';
 import { Toolbar } from './components/Toolbar';
@@ -112,7 +112,7 @@ function defaultLayout(a: DockviewApi) {
  *  (or not). type=KIND:NAME opens a Types entry. theme=ID is applied at
  *  startup. selfcontained=1|0 switches the pseudo C's self-contained form
  *  (read by the Output pane). dialog=usertypes opens the User types
- *  editor. */
+ *  editor, dialog=debuginfo the Debug info dialog. */
 function openDeepLink() {
   const q = new URLSearchParams(location.search);
   const opts: Record<string, unknown> = {};
@@ -141,6 +141,8 @@ function openDeepLink() {
   if (fn) openFunction(big(fn));
   // dialog=usertypes opens the User types editor.
   if (q.get('dialog') === 'usertypes') setState({ dialog: { kind: 'userTypes' } });
+  // dialog=debuginfo opens the Debug info dialog.
+  if (q.get('dialog') === 'debuginfo') setState({ dialog: { kind: 'debugInfo' } });
   // ?cve=ID (or ?cve_advisory=FILE.json&cve_patch=FILE.patch): run a CVE
   // check and show its markers.
   if (q.has('cve') || q.has('cve_advisory')) {
@@ -148,6 +150,14 @@ function openDeepLink() {
     runCveCheck({ id: q.get('cve') ?? undefined, advisory_file: q.get('cve_advisory') ?? undefined,
                   patch_file: q.get('cve_patch') ?? undefined });
   }
+}
+
+/** The status bar's debug info entry: "PDB: not loaded", "DWARF: in binary". */
+function debugInfoLabel(d: DebugInfo): string {
+  const kind = d.kind === 'pdb' ? 'PDB' : 'DWARF';
+  if (d.state === 'loaded') return `${kind}: ${d.inBinary ? 'in binary' : d.source?.split(/[\\/]/).pop() ?? ''}`;
+  if (d.state === 'missing') return `${kind}: not found`;
+  return `${kind}: not loaded`;
 }
 
 export function App() {
@@ -232,6 +242,9 @@ export function App() {
       <div className="statusbar">
         <span className="grow">{session?.kind === 'wasm' ? wasmStatus : session?.kind === 'js' ? jsStatus : status}</span>
         {session && <span>{session.format} · {session.name}{session.loader ? ' · loader applied' : ''}</span>}
+        {session?.debugInfo && session.debugInfo.kind !== 'none' &&
+          <a className="addr-link" style={{ fontFamily: 'inherit' }} title="Debug info…"
+             onClick={() => setState({ dialog: { kind: 'debugInfo' } })}>{debugInfoLabel(session.debugInfo)}</a>}
         {func && <span>{shownName(displayName(big(func.addr)))}</span>}
         {cursor !== null && <span>{hex(cursor)}</span>}
         {lift?.running && <span>lifting… {lift.elapsed.toFixed(1)}s</span>}

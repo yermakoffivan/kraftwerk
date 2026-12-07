@@ -1,0 +1,103 @@
+# Debug info, phase 1 (docs/debuginfo-design.md): where it is and whether it
+# belongs to the binary; nothing is loaded yet. The debug_info tool shows the
+# same status as sessionJson.debugInfo and /api/debuginfo.
+# RUN: rm -rf %t && mkdir -p %t/pe %t/other %t/store %t/elf %t/dd
+
+# PE: the CodeView (RSDS) record names the PDB by path, GUID and age; the
+# PDB at that path matches (same GUID as llvm-pdbutil reads from it).
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/pe/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/pe/x.obj /out:%t/pe/x.exe /pdb:%t/pe/x.pdb
+# RUN: llvm-pdbutil dump --summary %t/pe/x.pdb > %t/pe.out
+# RUN: kraftwerk-server %t/pe/x.exe --tool=debug_info --no-system-debug-paths >> %t/pe.out
+# RUN: FileCheck %s --check-prefix=PDB < %t/pe.out
+# PDB: GUID: {[[GUID:[0-9A-F-]+]]}
+# PDB: debug info: PDB (available)
+# PDB-NEXT: record: {{.*}}pe{{/|\\}}x.pdb
+# PDB-NEXT: GUID {[[GUID]]} age 1
+# PDB: looked at:
+# PDB-NEXT: {{.*}}x.pdb  matches
+# PDB: found: {{.*}}x.pdb
+
+# A PDB of another build at the same path: reported, not used.
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -DVARIANT -c %S/../Inputs/debuginfo.c -o %t/other/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/other/x.obj /out:%t/other/x.exe /pdb:%t/other/x.pdb
+# RUN: cp %t/pe/x.pdb %t/pe/x.pdb.good
+# RUN: cp %t/other/x.pdb %t/pe/x.pdb
+# RUN: kraftwerk-server %t/pe/x.exe --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=MISMATCH
+# MISMATCH: debug info: PDB (missing)
+# MISMATCH: x.pdb  GUID differs: the PDB is {{.*}} age 1 (built from another build)
+# MISMATCH: found: nothing
+# The same through the path argument and --pdb.
+# RUN: kraftwerk-server %t/pe/x.exe --tool=debug_info --tool-args='{"path":"%/t/pe/x.pdb.good"}' | FileCheck %s --check-prefix=GOOD
+# GOOD: x.pdb.good: matches
+# RUN: kraftwerk-server %t/pe/x.exe --pdb=%t/other/x.pdb --tool=debug_info | FileCheck %s --check-prefix=EXPLICIT
+# EXPLICIT: debug info: PDB (missing)
+# EXPLICIT: looked at:
+# EXPLICIT-NEXT: other{{/|\\}}x.pdb  GUID differs
+# EXPLICIT-NOT: matches
+
+# A PDB named only by file name (/pdbaltpath) is found beside the binary;
+# without one there, in a local symbol store (DIR/x.pdb/GUIDAGE/x.pdb).
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/pe/x.obj /out:%t/pe/alt.exe /pdb:%t/pe/build.pdb /pdbaltpath:alt.pdb
+# RUN: cp %t/pe/build.pdb %t/pe/alt.pdb
+# RUN: kraftwerk-server %t/pe/alt.exe --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=BESIDE
+# BESIDE: record: alt.pdb
+# BESIDE: found: {{.*}}pe{{/|\\}}alt.pdb
+# RUN: rm %t/pe/alt.pdb
+# RUN: kraftwerk-server %t/pe/alt.exe --tool=debug_info --no-system-debug-paths --symbol-store=%t/store > %t/store.out
+# RUN: FileCheck %s --check-prefix=STORE-MISSING < %t/store.out
+# STORE-MISSING: debug info: PDB (missing)
+# STORE-MISSING: store{{/|\\}}alt.pdb{{/|\\}}{{[0-9A-F]+}}{{/|\\}}alt.pdb  not found
+# RUN: %python -c "import os, re, shutil, sys; p = re.search(r'(\S+store\S+alt\.pdb)  not found', open(sys.argv[1]).read()).group(1); os.makedirs(os.path.dirname(p)); shutil.copy(sys.argv[2], p)" %t/store.out %t/pe/build.pdb
+# RUN: kraftwerk-server %t/pe/alt.exe --tool=debug_info --no-system-debug-paths --symbol-store=%t/store | FileCheck %s --check-prefix=STORE
+# STORE: debug info: PDB (available)
+# STORE: found: {{.*}}store{{.*}}alt.pdb
+
+# --debug-info=off: not even looked for.
+# RUN: kraftwerk-server %t/pe/x.exe --debug-info=off --tool=debug_info | FileCheck %s --check-prefix=OFF
+# OFF: debug info: none (off by option)
+
+# ELF: DWARF in the file.
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--build-id=0x0123456789abcdef0123456789abcdef01234567 %S/../Inputs/debuginfo.c -o %t/elf/x.so
+# RUN: kraftwerk-server %t/elf/x.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=INFILE
+# INFILE: debug info: DWARF (available)
+# INFILE-NEXT: build id: 0123456789abcdef0123456789abcdef01234567
+# INFILE-NEXT: in the binary: yes
+# INFILE: found: {{.*}}x.so
+
+# Split off: found by the debuglink beside the binary, then (moved) by its
+# build id under a debug directory.
+# RUN: llvm-objcopy --only-keep-debug %t/elf/x.so %t/elf/x.debug
+# RUN: llvm-objcopy --strip-debug --add-gnu-debuglink=%t/elf/x.debug %t/elf/x.so %t/elf/x-stripped.so
+# RUN: kraftwerk-server %t/elf/x-stripped.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=LINK
+# LINK: debug info: DWARF (available)
+# LINK: debuglink: x.debug (CRC 0x{{[0-9a-f]+}})
+# LINK: in the binary: no
+# LINK: elf{{/|\\}}x.debug  matches
+# RUN: mkdir -p %t/dd/.build-id/01
+# RUN: mv %t/elf/x.debug %t/dd/.build-id/01/23456789abcdef0123456789abcdef01234567.debug
+# RUN: kraftwerk-server %t/elf/x-stripped.so --tool=debug_info --no-system-debug-paths --debug-dir=%t/dd | FileCheck %s --check-prefix=BUILDID
+# BUILDID: debug info: DWARF (available)
+# BUILDID: found: {{.*}}.build-id{{/|\\}}01{{/|\\}}23456789abcdef0123456789abcdef01234567.debug
+# RUN: kraftwerk-server %t/elf/x-stripped.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=NOFILE
+# NOFILE: debug info: DWARF (missing)
+# NOFILE: x.debug  not found
+
+# No build id: the debuglink CRC decides; a debug file of another build is
+# reported.
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--build-id=none %S/../Inputs/debuginfo.c -o %t/elf/n.so
+# RUN: llvm-objcopy --only-keep-debug %t/elf/n.so %t/elf/n.debug
+# RUN: llvm-objcopy --strip-debug --add-gnu-debuglink=%t/elf/n.debug %t/elf/n.so %t/elf/n-stripped.so
+# RUN: kraftwerk-server %t/elf/n-stripped.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=CRC
+# CRC: debug info: DWARF (available)
+# CRC: n.debug  matches
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fuse-ld=lld -Wl,--build-id=none -DVARIANT %S/../Inputs/debuginfo.c -o %t/other/n.so
+# RUN: llvm-objcopy --only-keep-debug %t/other/n.so %t/elf/n.debug
+# RUN: kraftwerk-server %t/elf/n-stripped.so --tool=debug_info --no-system-debug-paths | FileCheck %s --check-prefix=BADCRC
+# BADCRC: debug info: DWARF (missing)
+# BADCRC: n.debug  CRC differs: 0x{{[0-9a-f]+}}, the debuglink says 0x{{[0-9a-f]+}}
+
+# No debug info at all.
+# RUN: llvm-objcopy --strip-debug %t/elf/n.so %t/elf/plain.so
+# RUN: kraftwerk-server %t/elf/plain.so --tool=debug_info | FileCheck %s --check-prefix=NONE
+# NONE: debug info: none (the binary names none)

@@ -129,7 +129,7 @@ export interface State {
   summaries: Map<string, Summary>;
   analysis: AnalysisStatus | null;
   naming: NamingStatus | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes'; addr?: bigint; word?: string };
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo'; addr?: bigint; word?: string };
   /** Bumped when the user types change (the Types pane searches again). */
   typesVersion: number;
 }
@@ -274,6 +274,10 @@ export async function loadSession(session: SessionInfo | null) {
   setState({ functions });
   setStatus(`${session.name}: ${functions.length} functions` +
             (session.notes?.length ? ` · ${session.notes.join(' · ')}` : ''));
+  // A PE that names a PDB: ask once per project (Not now is kept).
+  const dbg = session.debugInfo;
+  if (dbg?.kind === 'pdb' && (dbg.state === 'available' || dbg.state === 'missing'))
+    setState({ dialog: { kind: 'debugInfo' } });
   // Restore the agent conversation for this binary.
   try {
     const saved = await api.getExtra('agent');

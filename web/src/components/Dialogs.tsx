@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, big, hex, type RecentFile } from '../api';
 import { SetTypeDialog, UserTypesDialog } from './TypeDialogs';
+import { DebugInfoDialog } from './DebugInfoDialog';
 import {
   clearLiftCache, comment, getState, loadSession, navigate, refreshFunctions, rename,
   setState, setStatus, useStore, displayName, pollNaming, renameVariable, shownName } from '../store';
@@ -352,5 +353,6 @@ export function Dialogs() {
     case 'nameAllDex': return <NameAllDexDialog />;
     case 'setType': return <SetTypeDialog addr={d.addr ?? getState().cursor ?? 0n} />;
     case 'userTypes': return <UserTypesDialog />;
+    case 'debugInfo': return <DebugInfoDialog />;
   }
 }

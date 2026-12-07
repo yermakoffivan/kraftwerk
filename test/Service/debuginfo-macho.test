@@ -1,0 +1,21 @@
+# Debug info, phase 1 (docs/debuginfo-design.md): a Mach-O file's dSYM
+# beside it, matched by LC_UUID; the dSYM of another build is reported.
+# REQUIRES: macho-tools, dsymutil
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -target arm64-apple-macos13 -O2 -g -fno-stack-protector -c %S/../Inputs/debuginfo.c -o %t/m.o
+# RUN: ld64.lld -arch arm64 -platform_version macos 13.0 13.0 -dylib -o %t/m.dylib %t/m.o
+# RUN: kraftwerk-server %t/m.dylib --tool=debug_info | FileCheck %s --check-prefix=NODSYM
+# NODSYM: debug info: DWARF (missing)
+# NODSYM-NEXT: UUID: {{[0-9A-F-]+}}
+# NODSYM-NEXT: in the binary: no
+# NODSYM: m.dylib.dSYM{{/|\\}}Contents{{/|\\}}Resources{{/|\\}}DWARF{{/|\\}}m.dylib  not found
+# RUN: dsymutil %t/m.dylib -o %t/m.dylib.dSYM
+# RUN: kraftwerk-server %t/m.dylib --tool=debug_info | FileCheck %s --check-prefix=DSYM
+# DSYM: debug info: DWARF (available)
+# DSYM: m.dylib.dSYM{{.*}}m.dylib  matches
+# RUN: clang -target arm64-apple-macos13 -O2 -g -fno-stack-protector -DVARIANT -c %S/../Inputs/debuginfo.c -o %t/m2.o
+# RUN: ld64.lld -arch arm64 -platform_version macos 13.0 13.0 -dylib -o %t/m2.dylib %t/m2.o
+# RUN: dsymutil %t/m2.dylib -o %t/m2.dSYM
+# RUN: kraftwerk-server %t/m.dylib --debug-file=%t/m2.dSYM/Contents/Resources/DWARF/m2.dylib --tool=debug_info | FileCheck %s --check-prefix=OTHER
+# OTHER: debug info: DWARF (missing)
+# OTHER: m2.dylib  UUID differs: {{[0-9A-F-]+}}

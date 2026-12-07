@@ -118,6 +118,26 @@ static llvm::cl::opt<std::string> onePatch(
                             "recompile into a patched copy of BINARY"));
 static llvm::cl::opt<bool> onePatchWipe(
     "patch-wipe", llvm::cl::desc("with --patch: wipe the original code"));
+// Debug info (docs/debuginfo-design.md).
+static llvm::cl::opt<std::string> debugInfoMode(
+    "debug-info", llvm::cl::init("ask"),
+    llvm::cl::desc("debug info: auto (load what belongs to the binary), ask "
+                   "(Studio asks before loading a PDB; DWARF loads), off"));
+static llvm::cl::opt<std::string> pdbFile(
+    "pdb", llvm::cl::desc("the PDB to use for a PE file (checked by GUID and age)"));
+static llvm::cl::opt<std::string> debugFileOpt(
+    "debug-file", llvm::cl::desc("a separate DWARF file (checked by build id, "
+                                 "debuglink CRC or UUID)"));
+static llvm::cl::list<std::string> debugDirs(
+    "debug-dir", llvm::cl::desc("a debug directory laid out like /usr/lib/debug "
+                                "(repeatable)"));
+static llvm::cl::list<std::string> symbolStores(
+    "symbol-store", llvm::cl::desc("a local PDB symbol store (symsrv layout; "
+                                   "repeatable)"));
+static llvm::cl::opt<bool> noSystemDebugPaths(
+    "no-system-debug-paths",
+    llvm::cl::desc("do not look in /usr/lib/debug, the debuginfod cache or "
+                   "_NT_SYMBOL_PATH"));
 static llvm::cl::opt<std::string> onePatchOut(
     "patch-out", llvm::cl::desc("with --patch: output path"));
 
@@ -361,6 +381,44 @@ struct State {
 
 State state;
 
+json::Value candidateJson(const DebugCandidate &c) {
+  json::Object o{{"path", c.path}, {"exists", c.exists}, {"matches", c.matches}};
+  if (!c.note.empty())
+    o["note"] = c.note;
+  return o;
+}
+
+/// The session's debug info (DebugInfo.h): {kind, state, name, ...,
+/// found: [{path, exists, matches, note}], source}.
+json::Value debugInfoJson(Session &s) {
+  DebugLocation loc = s.debugLocation();
+  json::Object o{{"kind", loc.kindName()}, {"state", s.debugState()}};
+  json::Array found;
+  for (const DebugCandidate &c : loc.candidates)
+    found.push_back(candidateJson(c));
+  o["found"] = std::move(found);
+  if (loc.found)
+    o["source"] = *loc.found;
+  if (loc.kind == DebugLocation::Kind::Pdb) {
+    llvm::StringRef p = loc.pdbPath;
+    size_t at = p.find_last_of("/\\");
+    o["name"] = (at == llvm::StringRef::npos ? p : p.drop_front(at + 1)).str();
+    o["path"] = loc.pdbPath;
+    o["guid"] = loc.guid;
+    o["age"] = int64_t(loc.age);
+  } else if (loc.kind == DebugLocation::Kind::Dwarf) {
+    o["inBinary"] = loc.inBinary;
+    if (!loc.buildId.empty())
+      o["buildId"] = loc.buildId;
+    if (!loc.debugLink.empty())
+      o["debugLink"] = loc.debugLink;
+    if (!loc.uuid.empty())
+      o["uuid"] = loc.uuid;
+  }
+  o["identity"] = loc.identity();
+  return o;
+}
+
 json::Value sessionJson(Session &s) {
   auto img = s.image();
   json::Array segs;
@@ -387,6 +445,7 @@ json::Value sessionJson(Session &s) {
       notes.push_back(n);
     o["notes"] = std::move(notes);
   }
+  o["debugInfo"] = debugInfoJson(s);
   if (loader)
     o["loader"] = json::Object{{"stopReason", loader->stopReason},
                                {"stoppedAt", hex(loader->stoppedAt)},
@@ -3267,6 +3326,40 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(out));
   });
 
+  // Debug info (docs/debuginfo-design.md). GET /api/debuginfo -> the
+  // session's debugInfo; ?path=FILE checks that file against the binary
+  // -> {path, exists, matches, note}.
+  svr.Get("/api/debuginfo", [](const httplib::Request &req, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    if (!s) {
+      sendError(res, "no binary open", 400);
+      return;
+    }
+    if (req.has_param("path")) {
+      DebugLocation loc = s->debugLocation();
+      if (loc.kind == DebugLocation::Kind::None) {
+        sendError(res, "the binary names no debug info to check against", 400);
+        return;
+      }
+      sendJson(res, candidateJson(checkDebugFile(loc, s->path(), req.get_param_value("path"))));
+      return;
+    }
+    sendJson(res, debugInfoJson(*s));
+  });
+  // POST /api/debuginfo/decline: "not now", kept in the project.
+  svr.Post("/api/debuginfo/decline", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    if (!s) {
+      sendError(res, "no binary open", 400);
+      return;
+    }
+    s->declineDebugInfo();
+    sendJson(res, debugInfoJson(*s));
+  });
+  // POST /api/debuginfo/load {path?, force?}: not implemented yet (phase 2).
+  svr.Post("/api/debuginfo/load", [](const httplib::Request &, httplib::Response &res) {
+    sendError(res, "loading debug info is not implemented yet", 501);
+  });
   // The project's user types (Session.h): its C declarations and the
   // applied types.
   // GET /api/types/user -> {text, applied: [{key, decl, var}], library}
@@ -4493,6 +4586,22 @@ int main(int argc, char **argv) {
   }
   initializeLiftPipeline();
   service::Session::setOpenAsSnapshot(snapshotOpt);
+  {
+    Session::DebugOptions d;
+    if (debugInfoMode == "auto")
+      d.mode = Session::DebugMode::Auto;
+    else if (debugInfoMode == "off")
+      d.mode = Session::DebugMode::Off;
+    else if (debugInfoMode != "ask") {
+      llvm::errs() << "--debug-info must be auto, ask or off\n";
+      return 1;
+    }
+    d.locate.explicitFile = !pdbFile.empty() ? pdbFile : debugFileOpt;
+    d.locate.debugDirs.assign(debugDirs.begin(), debugDirs.end());
+    d.locate.symbolStores.assign(symbolStores.begin(), symbolStores.end());
+    d.locate.systemPaths = !noSystemDebugPaths;
+    Session::setDebugOptions(d);
+  }
   BinaryImage::setPreferredSlice(sliceOpt);
   state.agent.endpoint = llmEndpoint;
   state.agent.model = llmModel;

@@ -4,6 +4,7 @@
 #include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/CVE.h"
+#include "kraftwerk/Service/DebugInfo.h"
 #include "kraftwerk/Service/SourceLayout.h"
 #include <set>
 #include "kraftwerk/Service/ArgNotes.h"
@@ -613,6 +614,49 @@ std::vector<Tool> makeTools() {
                    }
                  }
                  os << "; " << n << " imports\n";
+                 return out;
+               }});
+
+  t.push_back({"debug_info",
+               "Status of the binary's debug info: the PDB a PE file names "
+               "(path, GUID, age) or the DWARF of an ELF / Mach-O file (in the "
+               "file, or a separate file found by build id, debuglink or dSYM "
+               "UUID), every file looked at and whether it matches, and the "
+               "state (available, missing, declined, loaded, none). With "
+               "'path', checks that file against the binary instead.",
+               schema({{"path", prop("string", "a debug file to check")}}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 DebugLocation loc = ctx.session.debugLocation();
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 if (std::string path = argStr(a, "path"); !path.empty()) {
+                   if (loc.kind == DebugLocation::Kind::None)
+                     return std::string("the binary names no debug info to check against\n");
+                   DebugCandidate c = checkDebugFile(loc, ctx.session.path(), path);
+                   os << c.path << ": " << (c.matches ? "matches" : c.note) << "\n";
+                   return out;
+                 }
+                 std::string st = ctx.session.debugState();
+                 if (loc.kind == DebugLocation::Kind::None) {
+                   os << "debug info: none (" << (st == "off" ? "off by option" : "the binary names none") << ")\n";
+                   return out;
+                 }
+                 os << "debug info: " << (loc.kind == DebugLocation::Kind::Pdb ? "PDB" : "DWARF")
+                    << " (" << st << ")\n";
+                 if (loc.kind == DebugLocation::Kind::Pdb)
+                   os << "  record: " << loc.pdbPath << "\n  GUID " << loc.guid << " age " << loc.age << "\n";
+                 if (!loc.buildId.empty())
+                   os << "  build id: " << loc.buildId << "\n";
+                 if (!loc.debugLink.empty())
+                   os << "  debuglink: " << loc.debugLink << formatv(" (CRC {0:x8})", loc.debugLinkCrc) << "\n";
+                 if (!loc.uuid.empty())
+                   os << "  UUID: " << loc.uuid << "\n";
+                 if (loc.kind == DebugLocation::Kind::Dwarf)
+                   os << "  in the binary: " << (loc.inBinary ? "yes" : "no") << "\n";
+                 os << "  looked at:\n";
+                 for (const DebugCandidate &c : loc.candidates)
+                   os << "    " << c.path << "  " << (c.matches ? "matches" : c.note) << "\n";
+                 os << "  found: " << (loc.found ? *loc.found : std::string("nothing")) << "\n";
                  return out;
                }});
 

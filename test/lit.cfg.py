@@ -51,6 +51,9 @@ if shutil.which("node") and os.path.isdir(babel_parser):
 # Mach-O tests build their inputs with clang and ld64.lld (no Apple SDK).
 if shutil.which("clang") and shutil.which("ld64.lld"):
     config.available_features.add("macho-tools")
+# dSYM bundles for the debug info tests.
+if shutil.which("dsymutil"):
+    config.available_features.add("dsymutil")
 # WebAssembly tests compile C inputs with clang --target=wasm32 + wasm-ld.
 if shutil.which("clang") and shutil.which("wasm-ld"):
     config.available_features.add("wasm-tools")

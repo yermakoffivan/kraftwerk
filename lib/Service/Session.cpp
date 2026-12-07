@@ -98,6 +98,7 @@ Session::open(const std::string &path) {
   s->current = std::make_shared<const BinaryImage>(s->original);
   s->openDatabase();
   s->rebuildUserTypes();
+  s->locateDebug();
   return s;
 }
 
