@@ -572,6 +572,14 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Release 0.2.0 (2026-12-07)
+
+- `v0.2.0` tagged; `packaging/release-notes.md` carries a "What's new" section per release (rewrite it before the next tag).
+- The service always generates x86-64 code: `initializeLiftPipeline()` sets up the X86 backend explicitly (not the host's), and CMake now refuses an LLVM without X86 or AArch64. The 0.1.0 macOS arm64 package could not lift for that reason. `scripts/smoke.sh SERVER` (the server lifts its own entry point) runs in `release.yml` on every package, because release builds have no Unicorn and so skip the lit suite.
+- Studio "demangle" is global (`store.demangle`, deep link `demangle=1`): the server adds `targetDemangled`/`refDemangled`/`labelDemangled` to instructions and a `demangled` map (mangled tokens in the views) to lift results; `web/src/demangle.ts` collects them, `shownName()` displays them, and CodeView replaces tokens with widgets, so the document text, search, links and renames keep the mangled names.
+- Pseudo C: `uadd/usub/sadd/ssub.sat`, `ctlz`, `cttz` (helpers that return the width for 0) and `bitreverse` (test/Service/pseudoc.test).
+- `kraftwerk-java` ships in the packages.
+
 ## Next items (in priority order)
 
 1. **Look at this session's Studio changes in a browser**: `n` on a
