@@ -37,7 +37,7 @@ unsigned win32ImportPops(llvm::StringRef import) {
       llvm::StringRef(d).starts_with("api-ms-win-crt") ||
       llvm::StringRef(d).starts_with("vcruntime") || !import.contains('!'))
     return 0;
-  auto p = PrototypeDB::forConvention(x86::Convention::Win64).function(import);
+  auto p = PrototypeDB::forLibrary("windows-x86").function(import);
   if (!p || p->variadic)
     return 0;
   unsigned bytes = 0;

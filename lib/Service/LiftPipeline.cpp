@@ -680,7 +680,7 @@ std::optional<Prototype> ownPrototype(const BinaryImage &image, uint64_t addr,
   auto sym = image.symbolAt(addr);
   if (!sym || sym->empty())
     return std::nullopt;
-  return PrototypeDB::forConvention(conv).function(*sym);
+  return PrototypeDB::forImage(image).function(*sym);
 }
 
 /// Virtual calls typed by the union of what some vtable has in their slot
@@ -777,14 +777,14 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     IntegerAttr k;
     if (importAttr) {
       label = importAttr.getValue().str();
-      s = importSummary(label, conv);
+      s = importSummary(label, conv, &PrototypeDB::forImage(image));
     } else if (matchPattern(target, m_Constant(&k))) {
       key = k.getValue().getZExtValue();
       // An import thunk (PLT entry): the import's prototype.
       if (auto t = image.importThunks().find(key);
           t != image.importThunks().end()) {
         label = t->second;
-        s = importSummary(label, conv);
+        s = importSummary(label, conv, &PrototypeDB::forImage(image));
       } else if (callees) {
         s = callees(key);
       }
@@ -793,7 +793,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       key = k.getValue().getZExtValue();
       if (auto imp = image.importAt(key)) {
         label = *imp;
-        s = importSummary(*imp, conv);
+        s = importSummary(*imp, conv, &PrototypeDB::forImage(image));
       }
     }
     // A virtual call on `this` in a method of class C: `call [[this] + N]`
@@ -848,7 +848,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           std::optional<CallSummary> fs;
           if (auto th = image.importThunks().find(f);
               th != image.importThunks().end())
-            fs = importSummary(th->second, conv);
+            fs = importSummary(th->second, conv, &PrototypeDB::forImage(image));
           else if (callees)
             fs = callees(f);
           if (!fs || !fs->complete) {
@@ -2139,8 +2139,7 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
 /// after the struct and its fields: `%_STARTUPINFOW.cb = getelementptr i8,
 /// ptr %stack, i64 N`. Only names change. Returns the number of named
 /// values.
-unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
-  const PrototypeDB &db = PrototypeDB::forConvention(conv);
+unsigned nameStructArgs(llvm::Module &m, const PrototypeDB &db) {
   unsigned named = 0;
   for (llvm::Function &f : m) {
     if (f.isDeclaration())
@@ -2485,7 +2484,7 @@ virtualCallPrototype(llvm::CallInst *c, llvm::Value *target,
   auto sym = image.symbolAt(slotFn);
   if (!sym)
     return std::nullopt;
-  auto proto = PrototypeDB::forConvention(conv).function(*sym);
+  auto proto = PrototypeDB::forImage(image).function(*sym);
   if (!proto)
     return std::nullopt;
   return std::make_pair(*proto, proto->name);
@@ -2497,11 +2496,10 @@ virtualCallPrototype(llvm::CallInst *c, llvm::Value *target,
 /// named after its fields (`%info.dwFlags`). Returns the number rewritten.
 unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
                           const std::vector<std::pair<std::string, CType>> &paramTypes,
-                          x86::Convention conv) {
+                          const PrototypeDB &db) {
   llvm::Function *f = m.getFunction(name);
   if (!f || f->isDeclaration())
     return 0;
-  const PrototypeDB &db = PrototypeDB::forConvention(conv);
   unsigned n = 0;
   for (llvm::Argument &a : f->args()) {
     if (!a.getType()->isPointerTy())
@@ -2609,7 +2607,7 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
     llvm::Instruction *unreachable = c->getNextNode();
     llvm::Function *f = c->getFunction();
     llvm::CallInst *nc = nullptr;
-    if (auto proto = PrototypeDB::forConvention(conv).function(*imp)) {
+    if (auto proto = PrototypeDB::forImage(image).function(*imp)) {
       std::string targetImp = *imp;
       std::string shortName = llvm::StringRef(*imp).rsplit('!').second.str();
       if (shortName.empty())
@@ -2844,7 +2842,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         int32_t id = bpf::helperIdFromTarget(a);
         if (const bpf::HelperInfo *h = bpf::lookupHelper(id)) {
           if (conv != Convention::None)
-            if (auto proto = PrototypeDB::forConvention(conv).function(h->name))
+            if (auto proto = PrototypeDB::forImage(image).function(h->name))
               if (typedImportCall(c, *proto, conv, h->name)) {
                 ++rewritten;
                 continue;
@@ -2892,17 +2890,14 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                        : target)) {
       // call [slot]: an import (i386: the 32-bit slot widened).
       llvm::Value *p = ld->getPointerOperand();
-      bool win32 = archI.arch == common::Arch::X86_32 && image.isPE();
       if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(p))
         if (ce->getOpcode() == llvm::Instruction::IntToPtr)
           if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
             if (auto imp = image.importAt(k->getZExtValue())) {
               name = sanitize(*imp);
-              s = importSummary(*imp, conv, win32);
+              s = importSummary(*imp, conv, &PrototypeDB::forImage(image));
               if (conv != Convention::None)
-                if (auto proto = PrototypeDB::forConvention(
-                                     win32 ? Convention::Win64 : conv)
-                                     .function(*imp))
+                if (auto proto = PrototypeDB::forImage(image).function(*imp))
                   if (typedImportCall(c, *proto, conv,
                                       proto->source.find("mangling") != std::string::npos
                                           ? proto->name
@@ -3882,8 +3877,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   if (req.wantLLVMOpt && optMod) {
     if (csig && conv && *conv != x86::Convention::None) {
       retypeFPParams(*optMod, name);
-      pointerParamGEPs(*optMod, name, csig->paramTypes, *conv);
-      nameStructArgs(*optMod, *conv);
+      pointerParamGEPs(*optMod, name, csig->paramTypes, PrototypeDB::forImage(image));
+      nameStructArgs(*optMod, PrototypeDB::forImage(image));
     }
     // Pseudo C of the C view (printer from remill-ir2c), before printLLVM
     // strips the debug lines that give its lines their addresses.
@@ -3900,7 +3895,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
             std::string first;
             if (pt.pointer)
               if (const RecordType *r =
-                      PrototypeDB::forConvention(*conv).recordForType(pt.spelling, true))
+                      PrototypeDB::forImage(image).recordForType(pt.spelling, true))
                 for (const RecordField &fd : r->fields)
                   if (fd.bitOffset == 0 && !fd.name.empty())
                     first = fd.name;
@@ -4136,13 +4131,10 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
 
 std::optional<CallSummary> service::importSummary(llvm::StringRef name,
                                                   x86::Convention conv,
-                                                  bool windows) {
-  // Prototypes from the platform headers (or the C++ mangling); Win32
-  // (cdecl/stdcall) from the Windows headers.
+                                                  const PrototypeDB *db) {
+  // Prototypes from the platform headers (or the C++ mangling).
   if (conv != x86::Convention::None)
-    if (auto p = PrototypeDB::forConvention(windows ? x86::Convention::Win64
-                                                    : conv)
-                     .function(name))
+    if (auto p = (db ? *db : PrototypeDB::forConvention(conv)).function(name))
       return summaryFromPrototype(*p, conv);
   // Windows API prototypes: integer/pointer argument count and whether a
   // value is returned. Arguments past the fourth are on the stack (win64).

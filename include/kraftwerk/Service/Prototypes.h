@@ -1,9 +1,9 @@
 //===- Prototypes.h - C prototypes and types from system headers -*- C++ -*-===//
 //
-// A database of function prototypes, records, typedefs and enums generated
-// from the platform headers by scripts/gen-protos.py (Windows API and CRT
-// for win64, glibc for SysV) and embedded in the binary. C++ names are
-// typed from their mangling instead (MSVC and Itanium).
+// Function prototypes, records, typedefs and enums of one platform, as the
+// lifter sees them: a view of a TypeLibrary (data/types, generated from the
+// platform headers), converted per entry on first use. C++ names are typed
+// from their mangling instead (MSVC and Itanium).
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,15 +16,22 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace kraftwerk {
+class BinaryImage;
+}
 
 namespace kraftwerk::bpf {
 struct BtfInfo;
 }
 
 namespace kraftwerk::service {
+
+class TypeLibrary;
 
 /// Registers function prototypes and struct layouts parsed from an eBPF `.BTF`
 /// section so lifted code gets typed parameters and struct field accesses.
@@ -74,7 +81,14 @@ struct RecordType {
 /// The prototype database of one platform (loaded on first use).
 class PrototypeDB {
 public:
-  /// win64 headers for Convention::Win64, glibc for SysV (and None).
+  /// The database of a type library ("windows-x86", see
+  /// Session::typeLibraryName); a missing library falls back to the nearest
+  /// one (windows-x64 for Windows, linux-x86 for 32-bit ARM, else linux-x64).
+  static const PrototypeDB &forLibrary(llvm::StringRef name);
+  /// The database of a binary's platform and architecture.
+  static const PrototypeDB &forImage(const BinaryImage &image);
+  /// windows-x64 for Convention::Win64, linux-x64 otherwise. Prefer
+  /// forLibrary with the binary's library: this one knows no i386 or arm64.
   static const PrototypeDB &forConvention(x86::Convention conv);
 
   /// By plain name; "dll!name" and "__imp_name" are accepted. C++ mangled
@@ -93,24 +107,23 @@ public:
   std::vector<std::string> search(llvm::StringRef prefix,
                                   unsigned limit = 50) const;
 
-  size_t numFunctions() const { return functions.size(); }
-  size_t numRecords() const { return records.size(); }
-  bool loaded() const { return ok; }
-  const std::string &error() const { return loadError; }
+  bool loaded() const { return lib != nullptr; }
+  /// The type library behind it (null if none loads).
+  const TypeLibrary *library() const { return lib; }
 
 private:
   PrototypeDB() = default;
-  void load(const unsigned char *begin, const unsigned char *end,
-            const std::string &source);
+  std::optional<Prototype> libraryFunction(llvm::StringRef name) const;
 
-  bool ok = false;
-  std::string loadError, sourceName;
-  std::map<std::string, Prototype, std::less<>> functions;
-  std::map<std::string, RecordType, std::less<>> records;
-  std::map<std::string, CType, std::less<>> typedefs;
-  std::map<std::string, std::vector<std::pair<std::string, int64_t>>,
-           std::less<>>
-      enums;
+  const TypeLibrary *lib = nullptr;
+  // Converted entries (nullopt: looked up, absent). Map nodes are stable,
+  // so pointers into them stay valid.
+  mutable std::mutex cacheMu;
+  mutable std::map<std::string, std::optional<Prototype>, std::less<>> functionCache;
+  mutable std::map<std::string, std::optional<RecordType>, std::less<>> recordCache;
+  mutable std::map<std::string, std::optional<std::vector<std::pair<std::string, int64_t>>>,
+                   std::less<>>
+      enumCache;
 };
 
 /// Types a C++ mangled name (MSVC "?..." or Itanium "_Z...") from the

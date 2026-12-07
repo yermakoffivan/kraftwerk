@@ -62,7 +62,7 @@
 # TYPE: DWORD cb; // +0x0
 # TYPE: LPWSTR lpReserved; // +0x8
 # RUN: kraftwerk-server %t.exe --tool=lookup_prototype --tool-args='{"name":"CreateProcessW"}' | FileCheck %s --check-prefix=PROTO
-# PROTO: BOOL CreateProcessW(LPCWSTR, LPWSTR, {{.*}}, LPSTARTUPINFOW, LPPROCESS_INFORMATION)
+# PROTO: BOOL CreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, {{.*}}, LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation)
 # PROTO: parameter 9 (LPSTARTUPINFOW) points to struct _STARTUPINFOW (104 bytes
 # RUN: kraftwerk-server %t.exe --tool=lookup_prototype --tool-args='{"name":"?exists@QFileInfo@@QEBA_NXZ"}' | FileCheck %s --check-prefix=MANGLED
 # MANGLED: bool QFileInfo::exists()
@@ -89,13 +89,13 @@
 # VCALL: call i8 %"vfn.QFileInfo::exists"(ptr nonnull %this)
 
 # A function exported under a C name the headers declare: its pointer
-# parameter is a pointer, and accesses through it are named after the
-# struct's fields.
+# parameter is a pointer named as in the header, and accesses through it are
+# named after the struct's fields.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"GetStartupInfoW","abi":"win64"}' | FileCheck %s --check-prefix=PARAM
-# PARAM: define void @GetStartupInfoW(ptr %rcx)
-# PARAM: store i32 104, ptr %rcx
-# PARAM: %"rcx->dwFlags" = getelementptr i8, ptr %rcx, i64 60
-# PARAM: store i32 256, ptr %"rcx->dwFlags"
+# PARAM: define void @GetStartupInfoW(ptr %lpStartupInfo)
+# PARAM: store i32 104, ptr %lpStartupInfo
+# PARAM: %"lpStartupInfo->dwFlags" = getelementptr i8, ptr %lpStartupInfo, i64 60
+# PARAM: store i32 256, ptr %"lpStartupInfo->dwFlags"
 
 # A global passed as a struct pointer: a named object, field addresses on it.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"spawn_global","abi":"win64"}' | FileCheck %s --check-prefix=GLOBAL
@@ -122,9 +122,9 @@
 # PSEUDOV: bool QFileInfo::isFile(QFileInfo *this) {
 # PSEUDOV: /* virtual */ QFileInfo::exists(this);
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"GetStartupInfoW","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOP
-# PSEUDOP: void GetStartupInfoW(LPSTARTUPINFOW rcx) {
-# PSEUDOP-NEXT: rcx->cb = 0x68;
-# PSEUDOP-NEXT: rcx->dwFlags = 0x100;
+# PSEUDOP: void GetStartupInfoW(LPSTARTUPINFOW lpStartupInfo) {
+# PSEUDOP-NEXT: lpStartupInfo->cb = 0x68;
+# PSEUDOP-NEXT: lpStartupInfo->dwFlags = 0x100;
 
 # An import thunk (a function that is only `jmp [slot]`, here without a
 # symbol of its own) becomes a function named after the import, and calls
@@ -137,6 +137,6 @@
 # THUNKLIFT: define {{.*}}i64 @via_thunk(i64 %rcx)
 # THUNKLIFT: call i32 @SetEvent(ptr
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"SetEvent","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=THUNKSELF
-# THUNKSELF: BOOL SetEvent(HANDLE rcx) {
+# THUNKSELF: BOOL SetEvent(HANDLE hEvent) {
 # THUNKSELF-NOT: jump_indirect
-# THUNKSELF: __imp_SetEvent(rcx);
+# THUNKSELF: __imp_SetEvent(hEvent);

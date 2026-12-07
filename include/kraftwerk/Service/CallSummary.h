@@ -40,13 +40,15 @@ struct CallSummary {
 using SummaryLookup = std::function<std::optional<CallSummary>(uint64_t)>;
 
 struct Prototype;
+class PrototypeDB;
 
 /// The summary of an import by name ("kernel32.dll!Sleep", "Sleep", or a
-/// C++ mangled name): from the platform header prototypes (see
-/// Prototypes.h), else a small built-in Windows API table.
+/// C++ mangled name): from the platform header prototypes in `db` (the
+/// binary's, PrototypeDB::forImage; null: by convention), else a small
+/// built-in Windows API table.
 std::optional<CallSummary> importSummary(llvm::StringRef name,
                                          x86::Convention conv,
-                                         bool windows = false);
+                                         const PrototypeDB *db = nullptr);
 
 /// Argument registers, stack slots and rax return of a C prototype under
 /// `conv` (Win64 assigns registers by position, SysV per class).

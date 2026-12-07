@@ -1,0 +1,212 @@
+# Type libraries and the Types window (design)
+
+Goal: every lifted view reads like source. Platform headers are parsed once
+into per-platform type libraries checked into the repo; the lifter, the
+pseudo C, the disassembly and a new Studio pane use them.
+
+## Starting point (what exists)
+
+- `scripts/gen-protos.py` (libclang) writes `data/protos/win64.json.gz` (Wine
+  headers) and `linux64.json.gz` (glibc): ~12,100 functions, ~6,650 records,
+  typedefs, enums. Embedded through `lib/Service/PrototypeData.c.in`.
+- `PrototypeDB` (`include/kraftwerk/Service/Prototypes.h`) types import calls,
+  own prototypes, struct arguments and fields (docs/webui.md, "Prototypes
+  from the platform headers"); `lookup_prototype` / `lookup_type` agent
+  tools; DWARF layouts in `lib/Service/DebugTypes.cpp`; Darwin is a
+  hand-written table in `Prototypes.cpp`.
+
+Gaps this design closes:
+
+| Gap | Consequence |
+| --- | --- |
+| Windows parameter names are empty (Wine headers omit them) | no `lpFileName` labels |
+| Types are flat (`spelling`, `class`, `size`, `pointer`) | no type graph: nested structs, arrays, function pointers, pointee chains |
+| No declaring header | no `#include` lines |
+| No `#define` constants, no parameter -> constant-set links | no `GENERIC_READ \| GENERIC_WRITE` |
+| Library chosen by calling convention (`forConvention`) | Mach-O, AArch64, i386 get glibc/Win64 data and x86-64 layouts |
+| No Types pane, no argument annotations in the disassembly | the feature itself |
+
+## Decisions (settled with the user, 2026-12-07)
+
+1. Windows: the **Windows SDK and MSVC headers** (names, types, layouts)
+   annotated from Microsoft's **win32metadata** (in/out/optional, DLL names,
+   enum/flag groups attached to parameters, returns and struct fields,
+   does-not-return, sets-last-error). The win32metadata NuGet package is under
+   the Windows SDK licence (`sdk_license.txt`, licence acceptance required),
+   not MIT: the `.winmd` stays out of the repo (`third_party/win32metadata/`
+   is gitignored); whether the generated Windows `.types` files are committed
+   is the user's call (open question below).
+2. Format: **JSON Lines text** in the repo (diffable), compressed and embedded
+   at build time.
+3. macOS: generated from the SDK and **checked in** like the others.
+4. Libraries beyond libc / Win32: **OpenSSL, zlib, libcurl**. No Qt.
+5. Pseudo C default: **`#include` lines** (a self-contained mode that emits the
+   used definitions is an option).
+
+## Phase 1: format v2
+
+One file per platform and architecture (layouts differ):
+
+```
+data/types/windows-x64.types   windows-x86.types   windows-arm64.types
+data/types/linux-x64.types     linux-x86.types     linux-arm64.types
+data/types/macos-arm64.types   macos-x64.types
+(later) android-arm64.types
+```
+
+Each file is JSON Lines, sorted by (kind, name), one declaration per line,
+first line a header. Every line starts with `"kind"` and `"name"` (the
+loader indexes lines by them without parsing JSON), the rest sorted. The
+exact grammar is the docstring of `scripts/types/typelib.py`:
+
+```json
+{"kind":"header","arch":"x64","format":2,"platform":"windows","pointer":8,"sources":["Windows SDK 10.0.26100.0","MSVC 14.44.35207"]}
+{"kind":"umbrella","name":"windows.h","covers":["fileapi.h","processthreadsapi.h","winnt.h",...]}
+{"kind":"type","name":"STARTUPINFOW","def":{"typedef":"struct _STARTUPINFOW"},"header":"processthreadsapi.h"}
+{"kind":"type","name":"struct _STARTUPINFOW","def":{"struct":{"align":8,"consts":{"dwFlags":"STARTUPINFOW_FLAGS"},"fields":[["cb","DWORD",0],["lpReserved","LPWSTR",64],...],"size":104}},"header":"processthreadsapi.h"}
+{"kind":"consts","name":"FILE_SHARE_MODE","flags":true,"type":"unsigned int","values":[["FILE_SHARE_NONE",0],["FILE_SHARE_DELETE",4],...]}
+{"kind":"func","name":"CreateFileW","header":"fileapi.h","lasterror":true,"lib":"kernel32.dll","params":[{"dir":"in","name":"lpFileName","type":"LPCWSTR"},{"consts":"FILE_SHARE_MODE","dir":"in","name":"dwShareMode","type":"DWORD"},...],"ret":"HANDLE","variadic":false}
+```
+
+- Type expressions: a name, or `ptr`, `const`, `array` (element, `n`),
+  `fn` (ret, params, variadic), or an inline `struct` / `union` / `enum`
+  for untagged definitions. Definitions: `builtin` (size, class, signed),
+  `typedef`, `struct` / `union` (size, align, fields: name, type, bit
+  offset, optional bit width; anonymous members have an empty name and an
+  inline record type), `enum`, `opaque` (declared, never defined).
+- Functions: named, typed parameters with direction (`in`, `out`, `inout`),
+  `opt` and an optional constant set; `noreturn`; `lasterror`;
+  `ret_consts`; `format` (index of a printf/scanf format string); `lib`
+  (dll/so/dylib); `cc` where it is not the platform default; `header`.
+- Constant sets: enum or `#define` groups, `flags` (OR-able) or plain values,
+  used for parameters, returns and struct fields.
+- Umbrella headers: what `#include` to print for a declaring header.
+- The build gzips each file into the embedded data (same `.incbin` path as
+  today); building needs neither libclang nor the SDKs.
+
+## Phase 2: generators
+
+`scripts/types/` (one script per source, a shared writer):
+
+`scripts/types/generate.py` drives them; `--only windows-x64` and
+`--headers "a.h b.h"` narrow a run for testing. A full run takes ~6 minutes.
+
+- **Shared** (`gen_headers.py`, libclang): one translation unit per header
+  (so one broken header costs only itself), declaring header from the
+  cursor's file, layouts from clang (`get_field_offsetof`), object-like
+  macros that evaluate to integers, umbrella coverage from the include graph.
+- **Windows**: the Windows SDK (newest version under `Windows Kits/10/Include`
+  with `um`, now 10.0.26100.0) and MSVC (`VC/Tools/MSVC/*/include`) headers,
+  parsed as `{x86_64,i686,aarch64}-pc-windows-msvc` with `-fms-compatibility`.
+  On Linux the SDK sits on a case-sensitive mount while its `#include`s mix
+  case: a clang VFS overlay with `"case-sensitive": "false"` fixes that.
+  `scripts/types/extra/msvc_runtime_exports.h` adds MSVC runtime exports no
+  header declares (frame handlers, `_CxxThrowException`, ...); it is parsed
+  last and its functions get no header. Then `gen_win32.py` annotates from
+  `third_party/win32metadata/Windows.Win32.winmd` (NuGet
+  `Microsoft.Windows.SDK.Win32Metadata`, unpacked; read by `winmd.py`, a
+  dependency-free ECMA-335 reader, since only the .NET runtime, not the SDK,
+  is installed): functions matched by name. `OVERRIDES` there adds bindings
+  the metadata lacks (`CreateFile*` access = `GENERIC_*` | `FILE_*` rights).
+- **Linux**: glibc (wide header list), pthread, OpenSSL, zlib, libcurl; run
+  per `-target` (x86_64, i686; aarch64 needs a sysroot, `--arm64-sysroot`,
+  e.g. Arch's `aarch64-linux-gnu-glibc`). Constant sets come from
+  `linux_consts.py` (open/mmap/socket/fcntl/signal/... flags, values taken
+  from the parsed macros), bound to parameters by name.
+- **macOS** (same script, `-isysroot` the SDK): libc, libdispatch,
+  CoreFoundation; arm64 and x86_64. Needs a Mac: a manually run CI job on
+  the `macos-15` runner uploads the files as an artifact to commit.
+- Test: `test/Types/` regenerates a small fixed header set and diffs it, and
+  checks the loader on each checked-in file (counts, a few known entries).
+
+Verified: every struct size, alignment and field offset in the generated
+files was checked by compiling static assertions against the same headers
+(Linux x64/x86 ~1,460 each, Windows x64/x86/arm64 ~35,500 each): 0
+mismatches.
+
+Generated (2026-12-07): linux-x64 8,150 functions / 1,742 types (3.0 MiB,
+260 KiB gzipped); windows-x64 ~15,900 functions / ~20,300 types / ~1,130
+constant sets (12 MiB, 1.3 MiB gzipped); x86 and arm64 similar.
+
+The user decided (2026-12-07) that the generated Windows `.types` files are
+committed; the `.winmd` itself stays out of the repo.
+
+## Phase 3: runtime `TypeLibrary`
+
+Started: `TypeLibrary` (`include/kraftwerk/Service/TypeLibrary.h`) loads the
+embedded libraries (`TypeLibraryData.c`, gzipped at build time by
+`cmake/GzipFile.cmake`), indexes lines by kind and name and parses an entry
+on first use; it spells types and declarations, prints definitions with
+offsets, finds the `#include` for a header and names constants and flag
+combinations. `Session::typeLibraryName()` picks the library; the
+`type_library` tool exposes it (`test/Service/type-library.test`).
+
+Done: `PrototypeDB` is a view of the binary's library
+(`PrototypeDB::forImage` / `forLibrary`, entries converted on first use;
+`forConvention` remains as a fallback that knows only windows-x64 and
+linux-x64). Every lifter, analysis, server and tool lookup uses the binary's
+library, so i386 PE gets windows-x86 layouts and Windows on ARM
+windows-arm64. Inline record members are flattened (`Misc.VirtualSize`).
+`data/protos`, `scripts/gen-protos.py` and `PrototypeData.c.in` are gone.
+Windows prototypes now carry parameter names, which name lifted arguments
+(`GetStartupInfoW(LPSTARTUPINFOW lpStartupInfo)`). Still to do:
+
+- Loads the library for the binary's platform (format: PE / ELF / Mach-O;
+  Android from ELF notes) and architecture, instead of by calling
+  convention. Lazy, indexed by name.
+- Layers, highest first: project types (user edits, project database) >
+  debug info (DWARF; PDB later) > platform library. DWARF types move into
+  the same model.
+- `PrototypeDB`'s API stays as a facade over it, so import typing, own
+  prototypes, struct naming and signatures keep working;
+  `test/Service/imports.test` and `signatures.test` guard that.
+
+## Phase 4: Types window (Studio)
+
+- New pane: search over functions, types, constant sets of the active
+  layers; a detail view with the C definition (field offsets as comments),
+  the declaring header and library.
+- "Used here": imports and functions of this binary that use the entry,
+  linked to the disassembly and the C view.
+- API: `GET /api/types?filter=&kind=`, `GET /api/types/{name}`; the agent's
+  `lookup_type` / `lookup_prototype` read the same data.
+
+## Phase 5: typed call arguments in the disassembly
+
+- For calls to a function with a prototype: find, backwards in the block
+  (and along a single predecessor), the instruction that sets each argument
+  register or outgoing stack slot (Win64, SysV, AAPCS64, i386 cdecl/stdcall)
+  and attach a comment:
+  `mov r8d, 3          ; dwShareMode = FILE_SHARE_READ | FILE_SHARE_WRITE`
+  `lea rcx, [rbp-40h]  ; lpStartupInfo (STARTUPINFOW *)`
+- Computed per function on the server, cached, sent in the instruction JSON
+  (`argNote`); the call's hover shows the full prototype. Graph view too.
+
+## Phase 6: pseudo C
+
+- `#include` lines for the used functions and types (umbrella-mapped,
+  minimal, sorted) instead of only `stdbool.h` / `stdint.h`; a
+  self-contained option emits the used definitions instead.
+- Type propagation on the LLVM IR of the C view: types flow from typed call
+  results and arguments, typed parameters and struct fields, forward and
+  backward; conflicting evidence falls back to the integer type. Names and
+  types change the printing only, never the semantics.
+- `p->field`, `p->arr[i]`, nested structs (generalizes `nameStructArgs`).
+- Symbolic constants for parameters, returns and comparisons with a
+  constant set: `GENERIC_READ | GENERIC_WRITE`, `h == INVALID_HANDLE_VALUE`;
+  bits outside the set stay hex.
+
+## Phase 7 (later): editing
+
+- Apply a type to a function signature, a global or a stack variable
+  (project database; wins over everything).
+- User types from C text: a small parser for struct / union / enum /
+  typedef / prototype declarations (the LLVM build has no clang libraries).
+
+## Order and milestones
+
+1. Phases 1-3 (foundation): Linux first (no external input needed), then
+   Windows once the winmd is in place, then macOS through CI.
+2. Phase 4: the first visible result.
+3. Phases 5-6: the readability payoff.
+4. Phase 7.

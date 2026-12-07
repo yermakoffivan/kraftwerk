@@ -10,3 +10,7 @@ corpus-private/
 deps/
 kraftwerk-*.tar.gz
 kraftwerk-*.zip
+
+# win32metadata (Windows SDK licence; generator input only, see docs/types-design.md)
+third_party/win32metadata/
+__pycache__/

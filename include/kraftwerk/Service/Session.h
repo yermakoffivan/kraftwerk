@@ -10,6 +10,7 @@
 #ifndef KRAFTWERK_SERVICE_SESSION_H
 #define KRAFTWERK_SERVICE_SESSION_H
 
+#include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Service/CallSummary.h"
 #include "kraftwerk/Service/Disassembler.h"
@@ -63,6 +64,12 @@ public:
   bool isX86_32() const {
     auto img = image();
     return img && img->arch() == BinaryImage::Arch::X86_32;
+  }
+  /// The type library for the binary's platform and architecture
+  /// ("windows-x64", "linux-x86", "macos-arm64"; see TypeLibrary::get).
+  std::string typeLibraryName() const {
+    auto img = image();
+    return img ? service::typeLibraryName(*img) : std::string(pe ? "windows-x64" : "linux-x64");
   }
   /// The binary's calling convention: AAPCS64 for AArch64, EBPF for eBPF,
   /// cdecl for i386, Win64 for PE, SysV otherwise; and its name.

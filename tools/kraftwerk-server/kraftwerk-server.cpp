@@ -280,7 +280,7 @@ json::Value insnJson(Session &s, const Insn &in,
     if (imp) {
       x86::Convention conv =
           s.defaultConvention();
-      if (auto p = PrototypeDB::forConvention(conv).function(*imp))
+      if (auto p = PrototypeDB::forLibrary(s.typeLibraryName()).function(*imp))
         o["comment"] = p->text();
     }
   }
@@ -3120,7 +3120,7 @@ void addRoutes(httplib::Server &svr) {
   svr.Get("/api/imports", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
     x86::Convention conv = s->defaultConvention();
-    const PrototypeDB &db = PrototypeDB::forConvention(conv);
+    const PrototypeDB &db = PrototypeDB::forLibrary(s->typeLibraryName());
     json::Array arr;
     for (auto &[slot, full] : s->image()->importSlots()) {
       auto [dll, name] = llvm::StringRef(full).rsplit('!');
@@ -3147,7 +3147,7 @@ void addRoutes(httplib::Server &svr) {
   svr.Get("/api/exports", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
     x86::Convention conv = s->defaultConvention();
-    const PrototypeDB &db = PrototypeDB::forConvention(conv);
+    const PrototypeDB &db = PrototypeDB::forLibrary(s->typeLibraryName());
     auto summaries = s->summaries(conv);
     json::Array arr;
     for (const BinaryImage::Export &e : s->image()->exports()) {

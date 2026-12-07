@@ -1,0 +1,32 @@
+# Platform type libraries (data/types, scripts/types/generate.py): the
+# library is chosen by the binary's platform and architecture; functions
+# carry headers, DLLs, parameter directions and constant sets; types their
+# layouts; constant sets name values and flag combinations.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/service.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe
+# RUN: kraftwerk-server %t.elf --tool=type_library --tool-args='{"name":"mmap"}' | FileCheck %s --check-prefix=LINUX
+# LINUX: void *mmap(void *addr, size_t len, int prot, int flags, int fd, __off_t offset);
+# LINUX: ; #include <sys/mman.h>
+# LINUX: ; 3 prot: values from mmap_prot
+# RUN: kraftwerk-server %t.elf --tool=type_library --tool-args='{"name":"struct sockaddr_in","kind":"type"}' | FileCheck %s --check-prefix=SOCKADDR
+# SOCKADDR: struct sockaddr_in { // 16 bytes
+# SOCKADDR: in_port_t sin_port; // +0x2
+# SOCKADDR: struct in_addr sin_addr; // +0x4
+# RUN: kraftwerk-server %t.exe --tool=type_library --tool-args='{"name":"CreateFileW"}' | FileCheck %s --check-prefix=WIN
+# WIN: HANDLE CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess,
+# WIN: ; #include <windows.h>  (declared in fileapi.h)
+# WIN: ; exported by kernel32.dll
+# WIN: ; 2 dwDesiredAccess: in values from FILE_GENERIC_ACCESS_RIGHTS
+# WIN: ; 4 lpSecurityAttributes: in optional
+# RUN: kraftwerk-server %t.exe --tool=type_library --tool-args='{"name":"VIRTUAL_ALLOCATION_TYPE","kind":"consts","value":12288}' | FileCheck %s --check-prefix=FLAGS
+# FLAGS: MEM_COMMIT | MEM_RESERVE
+# RUN: kraftwerk-server %t.exe --tool=type_library --tool-args='{"name":"FILE_GENERIC_ACCESS_RIGHTS","kind":"consts","value":3221225473}' | FileCheck %s --check-prefix=MIXED
+# MIXED: GENERIC_READ | GENERIC_WRITE | FILE_READ_DATA
+# RUN: kraftwerk-server %t.exe --tool=type_library --tool-args='{"name":"IMAGE_SECTION_HEADER","kind":"type","library":"windows-x86"}' | FileCheck %s --check-prefix=SECTION
+# SECTION: struct _IMAGE_SECTION_HEADER { // 40 bytes
+# SECTION:   union {
+# SECTION:     DWORD VirtualSize; // +0x8
+# SECTION:   } Misc; // +0x8
+# SECTION:   DWORD Characteristics; // +0x24, IMAGE_SECTION_CHARACTERISTICS
+# RUN: kraftwerk-server %t.exe --tool=type_library --tool-args='{"name":"nope","library":"plan9-mips"}' | FileCheck %s --check-prefix=MISSING
+# MISSING: no type library plan9-mips (have: linux-x64 linux-x86 windows-arm64 windows-x64 windows-x86)

@@ -6,11 +6,29 @@ if(KRAFTWERK_HAVE_SIMBA)
   set(KRAFTWERK_SERVICE_MBA KraftwerkMBA SiMBA::Core)
 endif()
 
-# The prototype databases are embedded with .incbin; rebuild when they change.
-set(KRAFTWERK_PROTOS_DIR ${PROJECT_SOURCE_DIR}/data/protos)
-configure_file(PrototypeData.c.in ${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c @ONLY)
-set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c PROPERTIES
-  OBJECT_DEPENDS "${KRAFTWERK_PROTOS_DIR}/win64.json.gz;${KRAFTWERK_PROTOS_DIR}/linux64.json.gz")
+# The type libraries (data/types/*.types, text; scripts/types/generate.py)
+# are compressed at build time and embedded with .incbin.
+file(GLOB KRAFTWERK_TYPELIBS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/data/types/*.types)
+set(KRAFTWERK_TYPELIB_EMBEDS "")
+set(KRAFTWERK_TYPELIB_ENTRIES "")
+set(KRAFTWERK_TYPELIB_GZ "")
+foreach(lib ${KRAFTWERK_TYPELIBS})
+  get_filename_component(name ${lib} NAME_WE)
+  string(MAKE_C_IDENTIFIER "kraftwerk_types_${name}" sym)
+  set(gz ${CMAKE_CURRENT_BINARY_DIR}/types/${name}.types.gz)
+  add_custom_command(OUTPUT ${gz}
+    COMMAND ${CMAKE_COMMAND} -DIN=${lib} -DOUT=${gz} -P ${PROJECT_SOURCE_DIR}/cmake/GzipFile.cmake
+    DEPENDS ${lib} ${PROJECT_SOURCE_DIR}/cmake/GzipFile.cmake
+    COMMENT "Compressing type library ${name}")
+  list(APPEND KRAFTWERK_TYPELIB_GZ ${gz})
+  string(APPEND KRAFTWERK_TYPELIB_EMBEDS "KW_EMBED(${sym}, \"${gz}\")\n")
+  string(APPEND KRAFTWERK_TYPELIB_ENTRIES "  {\"${name}\", ${sym}, ${sym}_end},\n")
+endforeach()
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/types)
+configure_file(TypeLibraryData.c.in ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c @ONLY)
+add_custom_target(KraftwerkTypeLibraries DEPENDS ${KRAFTWERK_TYPELIB_GZ})
+set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c PROPERTIES
+  OBJECT_DEPENDS "${KRAFTWERK_TYPELIB_GZ}")
 find_package(ZLIB REQUIRED)
 # Without Unicorn, lib/Emu/NoUnicorn.cpp provides emulateFunction.
 set(KRAFTWERK_FUNCTION_EMULATOR)
@@ -35,7 +53,8 @@ add_mlir_library(KraftwerkService
   JNI.cpp
   Prototypes.cpp
   PseudoC.cpp
-  ${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c
+  TypeLibrary.cpp
+  ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c
   Session.cpp
   CVE.cpp
   DebugTypes.cpp
@@ -76,3 +95,4 @@ if(MSVC)
 else()
   target_compile_options(obj.KraftwerkService PRIVATE -fexceptions)
 endif()
+add_dependencies(KraftwerkService KraftwerkTypeLibraries)

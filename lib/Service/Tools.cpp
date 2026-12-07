@@ -6,6 +6,7 @@
 #include "kraftwerk/Service/SourceLayout.h"
 #include <set>
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Service/TypeLibrary.h"
 
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Service/FunctionEmulator.h"
@@ -590,8 +591,7 @@ std::vector<Tool> makeTools() {
                  std::string out;
                  llvm::raw_string_ostream os(out);
                  unsigned n = 0;
-                 const PrototypeDB &db = PrototypeDB::forConvention(
-                     ctx.session.defaultConvention());
+                 const PrototypeDB &db = PrototypeDB::forLibrary(ctx.session.typeLibraryName());
                  for (auto &[slot, name] : ctx.session.image()->importSlots()) {
                    if (!filter.empty() &&
                        llvm::StringRef(name).lower().find(filter) == std::string::npos)
@@ -614,8 +614,7 @@ std::vector<Tool> makeTools() {
                "'dll!name'. With a trailing '*', lists names with that prefix.",
                schema({{"name", prop("string", "function name")}}, {"name"}),
                [](ToolContext &ctx, const json::Object &a) {
-                 const PrototypeDB &db = PrototypeDB::forConvention(
-                     ctx.session.defaultConvention());
+                 const PrototypeDB &db = PrototypeDB::forLibrary(ctx.session.typeLibraryName());
                  std::string name = argStr(a, "name");
                  if (llvm::StringRef(name).ends_with("*")) {
                    std::string out;
@@ -637,6 +636,102 @@ std::vector<Tool> makeTools() {
                  return out;
                }});
 
+  t.push_back({"type_library",
+               "The binary's platform type library (generated from the system "
+               "headers: Windows SDK with win32metadata annotations, glibc, "
+               "OpenSSL, zlib, libcurl). kind 'func' gives a declaration with "
+               "header, DLL and per-parameter direction and constant set; "
+               "'type' a definition with field offsets; 'consts' a constant "
+               "set, or with value the name of that value in the set. A "
+               "trailing '*' on name lists names with that prefix, a leading "
+               "'*' names containing the rest. library overrides the choice "
+               "(windows-x64, linux-x86, ...).",
+               schema({{"name", prop("string", "function, type or constant set name")},
+                       {"kind", prop("string", "func (default), type or consts")},
+                       {"value", prop("integer", "with kind consts: a value to name")},
+                       {"library", prop("string", "library name")}},
+                      {"name"}),
+               [](ToolContext &ctx, const json::Object &a) -> std::string {
+                 std::string libName = argStr(a, "library");
+                 if (libName.empty())
+                   libName = ctx.session.typeLibraryName();
+                 const TypeLibrary *lib = TypeLibrary::get(libName);
+                 if (!lib) {
+                   std::string have;
+                   for (const std::string &n : TypeLibrary::available())
+                     have += " " + n;
+                   return "no type library " + libName + " (have:" + have + ")\n";
+                 }
+                 std::string kindName = argStr(a, "kind");
+                 TypeLibrary::Kind kind = kindName == "type"     ? TypeLibrary::Type
+                                          : kindName == "consts" ? TypeLibrary::Consts
+                                                                 : TypeLibrary::Func;
+                 std::string nameArg = argStr(a, "name");
+                 llvm::StringRef name = nameArg;
+                 bool prefix = name.ends_with("*"), sub = name.starts_with("*");
+                 if (prefix || sub) {
+                   llvm::StringRef f = name.drop_front(sub ? 1 : 0).drop_back(prefix && !sub ? 1 : 0);
+                   if (sub && f.ends_with("*"))
+                     f = f.drop_back();
+                   std::string out;
+                   for (const std::string &n : lib->names(kind, f, 100, sub))
+                     out += n + "\n";
+                   return out.empty() ? std::string("no match\n") : out;
+                 }
+                 std::string out;
+                 if (kind == TypeLibrary::Type) {
+                   out = lib->definitionText(name);
+                   return out.empty() ? "no type " + name.str() + " in " + libName + "\n" : out;
+                 }
+                 if (kind == TypeLibrary::Consts) {
+                   const json::Object *c = lib->entry(kind, name);
+                   if (!c)
+                     return "no constant set " + name.str() + " in " + libName + "\n";
+                   if (auto v = a.getInteger("value")) {
+                     std::string n = lib->constantName(name, *v);
+                     return (n.empty() ? "no name" : n) + "\n";
+                   }
+                   out = name.str() + (c->getBoolean("flags").value_or(false) ? " (flags)" : "") + ":\n";
+                   if (const json::Array *vs = c->getArray("values"))
+                     for (const json::Value &vv : *vs)
+                       if (const json::Array *v = vv.getAsArray(); v && v->size() == 2)
+                         out += "  " + (*v)[0].getAsString().value_or("").str() + " = 0x" +
+                                llvm::utohexstr(uint64_t((*v)[1].getAsInteger().value_or(0)), true) + "\n";
+                   return out;
+                 }
+                 const json::Object *f = lib->entry(kind, name);
+                 if (!f)
+                   return "no function " + name.str() + " in " + libName + "\n";
+                 out = lib->declarationText(name) + ";\n";
+                 if (auto h = f->getString("header"))
+                   out += "; #include <" + lib->includeFor(*h) + ">  (declared in " + h->str() + ")\n";
+                 if (auto l = f->getString("lib"))
+                   out += "; exported by " + l->str() + "\n";
+                 if (f->getBoolean("noreturn").value_or(false))
+                   out += "; does not return\n";
+                 if (f->getBoolean("lasterror").value_or(false))
+                   out += "; sets the last error (GetLastError)\n";
+                 if (auto rc = f->getString("ret_consts"))
+                   out += "; returns " + rc->str() + "\n";
+                 if (const json::Array *ps = f->getArray("params"))
+                   for (size_t i = 0; i < ps->size(); ++i) {
+                     const json::Object *p = (*ps)[i].getAsObject();
+                     if (!p)
+                       continue;
+                     std::string notes;
+                     if (auto d = p->getString("dir"))
+                       notes += " " + d->str();
+                     if (p->getBoolean("opt").value_or(false))
+                       notes += " optional";
+                     if (auto c = p->getString("consts"))
+                       notes += " values from " + c->str();
+                     if (!notes.empty())
+                       out += "; " + std::to_string(i + 1) + " " +
+                              p->getString("name").value_or("").str() + ":" + notes + "\n";
+                   }
+                 return out;
+               }});
+
   t.push_back({"lookup_type",
                "Layout of a struct/union from the platform headers (field "
                "names, types and byte offsets for this target), the meaning of "
@@ -644,8 +739,7 @@ std::vector<Tool> makeTools() {
                "(LPSTARTUPINFOW) give the struct they point to.",
                schema({{"name", prop("string", "type name")}}, {"name"}),
                [](ToolContext &ctx, const json::Object &a) {
-                 const PrototypeDB &db = PrototypeDB::forConvention(
-                     ctx.session.defaultConvention());
+                 const PrototypeDB &db = PrototypeDB::forLibrary(ctx.session.typeLibraryName());
                  std::string name = argStr(a, "name");
                  std::string out;
                  if (auto t = db.typedefOf(name))

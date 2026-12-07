@@ -1,12 +1,12 @@
 //===- Prototypes.cpp - C prototypes and types from system headers --------===//
 //
-// The databases are gzip-compressed JSON files in data/protos (see
-// scripts/gen-protos.py), embedded by PrototypeData.c and parsed on first
-// use.
+// A view of the platform TypeLibrary (data/types): entries are converted
+// to the lifter's CType / Prototype / RecordType on first use.
 //
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Target/BPF/BTF.h"
 #include "kraftwerk/Target/BPF/Helpers.h"
 
@@ -19,63 +19,57 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 
-#include <zlib.h>
-
 #include <mutex>
 
 using namespace kraftwerk;
 using namespace kraftwerk::service;
 namespace json = llvm::json;
 
-extern "C" {
-extern const unsigned char kraftwerk_protos_win64[];
-extern const unsigned char kraftwerk_protos_win64_end[];
-extern const unsigned char kraftwerk_protos_linux64[];
-extern const unsigned char kraftwerk_protos_linux64_end[];
-}
-
 namespace {
 
-bool gunzip(const unsigned char *data, size_t size, std::string &out,
-            std::string &error) {
-  z_stream zs{};
-  if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
-    error = "inflateInit2 failed";
-    return false;
-  }
-  zs.next_in = const_cast<unsigned char *>(data);
-  zs.avail_in = unsigned(size);
-  char buf[1 << 16];
-  int rc;
-  do {
-    zs.next_out = reinterpret_cast<unsigned char *>(buf);
-    zs.avail_out = sizeof(buf);
-    rc = inflate(&zs, Z_NO_FLUSH);
-    if (rc != Z_OK && rc != Z_STREAM_END) {
-      error = zs.msg ? zs.msg : "inflate failed";
-      inflateEnd(&zs);
-      return false;
-    }
-    out.append(buf, sizeof(buf) - zs.avail_out);
-  } while (rc != Z_STREAM_END);
-  inflateEnd(&zs);
-  return true;
+/// The lifter's view of a type expression: as written, with its class and
+/// size. `decay`: arrays and functions as parameters are pointers.
+CType ctypeOf(const TypeLibrary &lib, const json::Value &t, bool decay) {
+  CType c;
+  c.spelling = lib.spell(t);
+  TypeLibrary::Layout l = lib.layout(t);
+  using L = TypeLibrary::Layout;
+  c.cls = l.cls == L::FP ? CType::FP
+          : l.cls == L::Record ? CType::Record
+          : l.cls == L::Void ? CType::Void
+                             : CType::Int;
+  c.pointer = l.cls == L::Pointer || l.cls == L::Array || l.cls == L::Function;
+  c.size = l.cls == L::Pointer || l.cls == L::Function || (decay && l.cls == L::Array)
+               ? lib.pointerSize()
+               : unsigned(l.size);
+  return c;
 }
 
-CType typeFrom(const json::Value *v) {
-  CType t;
-  const json::Object *o = v ? v->getAsObject() : nullptr;
-  if (!o)
-    return t;
-  t.spelling = o->getString("spelling").value_or("").str();
-  llvm::StringRef cls = o->getString("class").value_or("int");
-  t.cls = cls == "fp" ? CType::FP
-          : cls == "record" ? CType::Record
-          : cls == "void" ? CType::Void
-                          : CType::Int;
-  t.size = unsigned(o->getInteger("size").value_or(0));
-  t.pointer = o->getBoolean("pointer").value_or(false);
-  return t;
+/// Fields of a record; inline record members are flattened (named ones as
+/// "Misc.VirtualSize", anonymous ones under their own names).
+void addFields(const TypeLibrary &lib, const json::Object &rec, const std::string &prefix,
+               int64_t baseBits, std::vector<RecordField> &out) {
+  const json::Array *fs = rec.getArray("fields");
+  if (!fs)
+    return;
+  for (const json::Value &fv : *fs) {
+    const json::Array *f = fv.getAsArray();
+    if (!f || f->size() < 3)
+      continue;
+    std::string name = (*f)[0].getAsString().value_or("").str();
+    const json::Value &t = (*f)[1];
+    int64_t off = (*f)[2].getAsInteger().value_or(-1);
+    int64_t bits = off < 0 || baseBits < 0 ? -1 : baseBits + off;
+    const json::Object *o = t.getAsObject();
+    const json::Object *inner = !o                     ? nullptr
+                                : o->getObject("struct") ? o->getObject("struct")
+                                                         : o->getObject("union");
+    if (inner) {
+      addFields(lib, *inner, name.empty() ? prefix : prefix + name + ".", bits, out);
+      continue;
+    }
+    out.push_back({prefix + name, ctypeOf(lib, t, false), bits});
+  }
 }
 
 /// "kernel32.dll!Sleep", "__imp_Sleep", "Sleep@4" -> "Sleep".
@@ -123,87 +117,55 @@ std::string RecordType::text() const {
   return s + "};";
 }
 
-void PrototypeDB::load(const unsigned char *begin, const unsigned char *end,
-                       const std::string &source) {
-  sourceName = source;
-  std::string text;
-  if (!gunzip(begin, size_t(end - begin), text, loadError))
-    return;
-  auto parsed = json::parse(text);
-  if (!parsed) {
-    loadError = llvm::toString(parsed.takeError());
-    return;
+const PrototypeDB &PrototypeDB::forLibrary(llvm::StringRef name) {
+  static std::mutex m;
+  static std::map<std::string, std::unique_ptr<PrototypeDB>, std::less<>> dbs;
+  std::lock_guard<std::mutex> g(m);
+  auto &slot = dbs[name.str()];
+  if (!slot) {
+    slot.reset(new PrototypeDB());
+    slot->lib = TypeLibrary::get(name);
+    if (!slot->lib) {
+      const char *fallback = name.starts_with("windows-") ? "windows-x64"
+                             : name.ends_with("-arm")     ? "linux-x86"
+                                                          : "linux-x64";
+      slot->lib = TypeLibrary::get(fallback);
+    }
   }
-  const json::Object *root = parsed->getAsObject();
-  if (!root) {
-    loadError = "not an object";
-    return;
-  }
-  if (const json::Object *fs = root->getObject("functions"))
-    for (const auto &[name, v] : *fs) {
-      const json::Object *o = v.getAsObject();
-      if (!o)
-        continue;
-      Prototype p;
-      p.name = name.str();
-      p.ret = typeFrom(o->get("ret"));
-      p.variadic = o->getBoolean("variadic").value_or(false);
-      p.source = source;
-      if (const json::Array *ps = o->getArray("params"))
-        for (const json::Value &pv : *ps)
-          if (const json::Array *pa = pv.getAsArray(); pa && pa->size() == 2)
-            p.params.push_back(
-                {(*pa)[0].getAsString().value_or("").str(), typeFrom(&(*pa)[1])});
-      functions.emplace(p.name, std::move(p));
-    }
-  if (const json::Object *rs = root->getObject("records"))
-    for (const auto &[name, v] : *rs) {
-      const json::Object *o = v.getAsObject();
-      if (!o)
-        continue;
-      RecordType r;
-      r.name = name.str();
-      r.isUnion = o->getString("kind").value_or("") == "union";
-      r.size = unsigned(o->getInteger("size").value_or(0));
-      r.align = unsigned(o->getInteger("align").value_or(0));
-      if (const json::Array *fs = o->getArray("fields"))
-        for (const json::Value &fv : *fs)
-          if (const json::Array *fa = fv.getAsArray(); fa && fa->size() == 3)
-            r.fields.push_back({(*fa)[0].getAsString().value_or("").str(),
-                                typeFrom(&(*fa)[1]),
-                                (*fa)[2].getAsInteger().value_or(-1)});
-      records.emplace(r.name, std::move(r));
-    }
-  if (const json::Object *ts = root->getObject("typedefs"))
-    for (const auto &[name, v] : *ts)
-      typedefs.emplace(name.str(), typeFrom(&v));
-  if (const json::Object *es = root->getObject("enums"))
-    for (const auto &[name, v] : *es) {
-      auto &list = enums[name.str()];
-      if (const json::Array *a = v.getAsArray())
-        for (const json::Value &cv : *a)
-          if (const json::Array *c = cv.getAsArray(); c && c->size() == 2)
-            list.push_back({(*c)[0].getAsString().value_or("").str(),
-                            (*c)[1].getAsInteger().value_or(0)});
-    }
-  ok = true;
+  return *slot;
+}
+
+const PrototypeDB &PrototypeDB::forImage(const BinaryImage &image) {
+  return forLibrary(typeLibraryName(image));
 }
 
 const PrototypeDB &PrototypeDB::forConvention(x86::Convention conv) {
-  static PrototypeDB win, glibc;
-  static std::once_flag winOnce, glibcOnce;
-  if (conv == x86::Convention::Win64) {
-    std::call_once(winOnce, [] {
-      win.load(kraftwerk_protos_win64, kraftwerk_protos_win64_end,
-               "win64 headers");
-    });
-    return win;
+  return forLibrary(conv == x86::Convention::Win64 ? "windows-x64" : "linux-x64");
+}
+
+std::optional<Prototype> PrototypeDB::libraryFunction(llvm::StringRef name) const {
+  if (!lib)
+    return std::nullopt;
+  std::lock_guard<std::mutex> g(cacheMu);
+  if (auto it = functionCache.find(name); it != functionCache.end())
+    return it->second;
+  std::optional<Prototype> out;
+  if (const json::Object *f = lib->entry(TypeLibrary::Func, name)) {
+    Prototype p;
+    p.name = name.str();
+    const json::Value *ret = f->get("ret");
+    p.ret = ret ? ctypeOf(*lib, *ret, true) : CType{"void", CType::Void, 0, false};
+    p.variadic = f->getBoolean("variadic").value_or(false);
+    p.source = lib->name() + " headers";
+    if (const json::Array *ps = f->getArray("params"))
+      for (const json::Value &pv : *ps)
+        if (const json::Object *po = pv.getAsObject())
+          if (const json::Value *t = po->get("type"))
+            p.params.push_back({po->getString("name").value_or("").str(), ctypeOf(*lib, *t, true)});
+    out = std::move(p);
   }
-  std::call_once(glibcOnce, [] {
-    glibc.load(kraftwerk_protos_linux64, kraftwerk_protos_linux64_end,
-               "glibc headers");
-  });
-  return glibc;
+  functionCache.emplace(name.str(), out);
+  return out;
 }
 
 /// The ARM EABI run-time helpers (division, 64-bit arithmetic, soft-float,
@@ -451,17 +413,15 @@ std::optional<Prototype> PrototypeDB::function(llvm::StringRef name) const {
     return p;
   if (plain.starts_with("?") || plain.starts_with("_Z"))
     return prototypeFromMangledName(plain);
-  auto it = functions.find(plain);
-  if (it == functions.end()) {
-    // stdcall-decorated or underscore-prefixed spellings.
-    llvm::StringRef base = plain.split('@').first;
-    it = functions.find(base);
-    if (it == functions.end() && base.consume_front("_"))
-      it = functions.find(base);
-    if (it == functions.end())
-      return std::nullopt;
-  }
-  return it->second;
+  if (auto p = libraryFunction(plain))
+    return p;
+  // stdcall-decorated or underscore-prefixed spellings.
+  llvm::StringRef base = plain.split('@').first;
+  if (auto p = libraryFunction(base))
+    return p;
+  if (base.consume_front("_"))
+    return libraryFunction(base);
+  return std::nullopt;
 }
 
 const RecordType *PrototypeDB::record(llvm::StringRef name) const {
@@ -470,15 +430,54 @@ const RecordType *PrototypeDB::record(llvm::StringRef name) const {
     if (auto it = gExtraRecords.find(name); it != gExtraRecords.end())
       return &it->second;
   }
-  auto it = records.find(name);
-  return it == records.end() ? nullptr : &it->second;
+  if (!lib)
+    return nullptr;
+  llvm::StringRef plain = name.trim();
+  plain.consume_front("struct ");
+  plain.consume_front("union ");
+  std::lock_guard<std::mutex> g(cacheMu);
+  if (auto it = recordCache.find(plain); it != recordCache.end())
+    return it->second ? &*it->second : nullptr;
+  std::optional<RecordType> out;
+  // A typedef ("STARTUPINFOW") or a tag ("_STARTUPINFOW", spelled
+  // "struct _STARTUPINFOW" in the library).
+  for (std::string cand : {plain.str(), "struct " + plain.str(), "union " + plain.str()}) {
+    if (!lib->definition(cand))
+      continue;
+    const json::Value *r = lib->resolve(json::Value(cand));
+    const json::Object *o = r ? r->getAsObject() : nullptr;
+    if (!o)
+      continue;
+    for (const char *kw : {"struct", "union"})
+      if (const json::Object *rec = o->getObject(kw)) {
+        RecordType rt;
+        rt.name = plain.str();
+        rt.isUnion = llvm::StringRef(kw) == "union";
+        rt.size = unsigned(rec->getInteger("size").value_or(0));
+        rt.align = unsigned(rec->getInteger("align").value_or(0));
+        addFields(*lib, *rec, "", 0, rt.fields);
+        out = std::move(rt);
+        break;
+      }
+    if (out)
+      break;
+  }
+  auto &slot = recordCache[plain.str()];
+  slot = std::move(out);
+  return slot ? &*slot : nullptr;
 }
 
 std::optional<CType> PrototypeDB::typedefOf(llvm::StringRef name) const {
-  auto it = typedefs.find(name);
-  if (it == typedefs.end())
+  if (!lib)
     return std::nullopt;
-  return it->second;
+  const json::Value *d = lib->definition(name);
+  const json::Object *o = d ? d->getAsObject() : nullptr;
+  if (!o || !o->get("typedef"))
+    return std::nullopt;
+  json::Value t(name.str());
+  CType c = ctypeOf(*lib, t, false);
+  c.spelling = lib->canonicalSpelling(t);
+  return c;
 }
 
 const RecordType *PrototypeDB::recordForType(llvm::StringRef name,
@@ -506,23 +505,48 @@ const RecordType *PrototypeDB::recordForType(llvm::StringRef name,
 
 const std::vector<std::pair<std::string, int64_t>> *
 PrototypeDB::enumConstants(llvm::StringRef name) const {
-  auto it = enums.find(name);
-  return it == enums.end() ? nullptr : &it->second;
+  if (!lib)
+    return nullptr;
+  std::lock_guard<std::mutex> g(cacheMu);
+  if (auto it = enumCache.find(name); it != enumCache.end())
+    return it->second ? &*it->second : nullptr;
+  std::optional<std::vector<std::pair<std::string, int64_t>>> out;
+  auto take = [&](const json::Array *vs) {
+    if (!vs)
+      return;
+    out.emplace();
+    for (const json::Value &vv : *vs)
+      if (const json::Array *v = vv.getAsArray(); v && v->size() == 2)
+        out->push_back({(*v)[0].getAsString().value_or("").str(),
+                        (*v)[1].getAsInteger().value_or(0)});
+  };
+  // An enum type (typedef or tag), else a constant set (FILE_SHARE_MODE).
+  for (std::string cand : {name.str(), "enum " + name.str()}) {
+    if (!lib->definition(cand))
+      continue;
+    const json::Value *r = lib->resolve(json::Value(cand));
+    const json::Object *o = r ? r->getAsObject() : nullptr;
+    if (const json::Object *e = o ? o->getObject("enum") : nullptr) {
+      take(e->getArray("values"));
+      break;
+    }
+  }
+  if (!out)
+    if (const json::Object *c = lib->entry(TypeLibrary::Consts, name))
+      take(c->getArray("values"));
+  auto &slot = enumCache[name.str()];
+  slot = std::move(out);
+  return slot ? &*slot : nullptr;
 }
 
 std::vector<std::string> PrototypeDB::search(llvm::StringRef prefix,
                                              unsigned limit) const {
   std::vector<std::string> out;
-  auto scan = [&](const auto &map) {
-    for (auto it = map.lower_bound(prefix);
-         it != map.end() && out.size() < limit &&
-         llvm::StringRef(it->first).starts_with(prefix);
-         ++it)
-      out.push_back(it->first);
-  };
-  scan(functions);
-  scan(records);
-  scan(typedefs);
+  if (!lib)
+    return out;
+  for (TypeLibrary::Kind k : {TypeLibrary::Func, TypeLibrary::Type})
+    for (std::string &n : lib->names(k, prefix, limit - unsigned(out.size())))
+      out.push_back(std::move(n));
   return out;
 }
 
