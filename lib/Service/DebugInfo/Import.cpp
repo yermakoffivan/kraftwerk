@@ -13,6 +13,7 @@
 #include "kraftwerk/Support/BinaryImage.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -36,9 +37,28 @@ std::string DebugImport::toJson() const {
   json::Array warns;
   for (const std::string &w : warnings)
     warns.push_back(w);
-  json::Object o{{"source", source},   {"identity", identity}, {"kind", kind},
+  json::Array fileNames;
+  for (const std::string &f : files)
+    fileNames.push_back(f);
+  // Lines as one flat array: address delta, file, line per row.
+  json::Array rows;
+  uint64_t prev = 0;
+  for (const Line &l : lines) {
+    rows.push_back(int64_t(l.addr - prev));
+    rows.push_back(int64_t(l.file));
+    rows.push_back(int64_t(l.line));
+    prev = l.addr;
+  }
+  json::Array ins;
+  for (const auto &[p, st] : inputs)
+    ins.push_back(json::Array{p, st});
+  json::Array vars;
+  for (const VarLoc &v : varLocs)
+    vars.push_back(json::Array{int64_t(v.lo), int64_t(v.hi - v.lo), v.name, v.where});
+  json::Object o{{"inputs", std::move(ins)}, {"vars", std::move(vars)}, {"source", source},   {"identity", identity}, {"kind", kind},
                  {"path", path},       {"entries", entries},   {"symbols", std::move(syms)},
-                 {"warnings", std::move(warns)}};
+                 {"warnings", std::move(warns)}, {"files", std::move(fileNames)},
+                 {"lines", std::move(rows)}};
   std::string out;
   raw_string_ostream os(out);
   os << json::Value(std::move(o));
@@ -76,7 +96,95 @@ std::optional<DebugImport> DebugImport::fromJson(StringRef text) {
   if (const json::Array *a = o->getArray("warnings"))
     for (const json::Value &w : *a)
       imp.warnings.push_back(w.getAsString().value_or("").str());
+  if (const json::Array *a = o->getArray("inputs"))
+    for (const json::Value &e : *a)
+      if (const json::Array *t = e.getAsArray(); t && t->size() == 2)
+        imp.inputs.push_back({(*t)[0].getAsString().value_or("").str(),
+                              (*t)[1].getAsString().value_or("").str()});
+  if (const json::Array *a = o->getArray("vars"))
+    for (const json::Value &e : *a)
+      if (const json::Array *t = e.getAsArray(); t && t->size() == 4) {
+        VarLoc v;
+        v.lo = uint64_t((*t)[0].getAsInteger().value_or(0));
+        v.hi = v.lo + uint64_t((*t)[1].getAsInteger().value_or(0));
+        v.name = (*t)[2].getAsString().value_or("").str();
+        v.where = (*t)[3].getAsString().value_or("").str();
+        imp.varLocs.push_back(std::move(v));
+      }
+  if (const json::Array *a = o->getArray("files"))
+    for (const json::Value &f : *a)
+      imp.files.push_back(f.getAsString().value_or("").str());
+  if (const json::Array *a = o->getArray("lines")) {
+    if (a->size() % 3)
+      return std::nullopt;
+    uint64_t addr = 0;
+    for (size_t i = 0; i < a->size(); i += 3) {
+      addr += uint64_t((*a)[i].getAsInteger().value_or(0));
+      imp.lines.push_back({addr, uint32_t((*a)[i + 1].getAsInteger().value_or(0)),
+                           uint32_t((*a)[i + 2].getAsInteger().value_or(0))});
+    }
+  }
   return imp;
+}
+
+std::string service::fileStamp(StringRef path) {
+  sys::fs::file_status stat;
+  if (sys::fs::status(path, stat) || !sys::fs::exists(stat))
+    return std::string();
+  return std::to_string(stat.getSize()) + ":" +
+         std::to_string(stat.getLastModificationTime().time_since_epoch().count());
+}
+
+std::optional<DebugImport::Line> DebugImport::lineAt(uint64_t addr) const {
+  auto it = std::upper_bound(lines.begin(), lines.end(), addr,
+                             [](uint64_t a, const Line &l) { return a < l.addr; });
+  if (it == lines.begin())
+    return std::nullopt;
+  --it;
+  if (!it->line || it->file >= files.size())
+    return std::nullopt;
+  return *it;
+}
+
+void dbg::finishVarLocs(DebugImport &imp) {
+  using V = DebugImport::VarLoc;
+  std::stable_sort(imp.varLocs.begin(), imp.varLocs.end(), [](const V &a, const V &b) {
+    return std::tie(a.name, a.where, a.lo) < std::tie(b.name, b.where, b.lo);
+  });
+  std::vector<V> out;
+  for (V &v : imp.varLocs) {
+    if (v.hi <= v.lo || v.name.empty())
+      continue;
+    if (!out.empty() && out.back().name == v.name && out.back().where == v.where &&
+        v.lo <= out.back().hi) {
+      out.back().hi = std::max(out.back().hi, v.hi);
+      continue;
+    }
+    out.push_back(std::move(v));
+  }
+  std::stable_sort(out.begin(), out.end(), [](const V &a, const V &b) {
+    return std::tie(a.lo, a.name) < std::tie(b.lo, b.name);
+  });
+  imp.varLocs = std::move(out);
+}
+
+using Line = DebugImport::Line;
+void dbg::finishLines(DebugImport &imp) {
+  std::stable_sort(imp.lines.begin(), imp.lines.end(),
+                   [](const Line &a, const Line &b) { return a.addr < b.addr; });
+  std::vector<DebugImport::Line> out;
+  for (const DebugImport::Line &l : imp.lines) {
+    if (!out.empty() && out.back().addr == l.addr) {
+      // A sequence's end marker yields to code starting at that address.
+      if (l.line || !out.back().line)
+        out.back() = l;
+      continue;
+    }
+    if (!out.empty() && out.back().file == l.file && out.back().line == l.line)
+      continue;
+    out.push_back(l);
+  }
+  imp.lines = std::move(out);
 }
 
 void dbg::finishSymbols(DebugImport &imp) {
@@ -124,6 +232,8 @@ std::optional<DebugImport> service::importDebugInfo(const DebugLocation &loc, St
   if (size_t dropped = before - imp->symbols.size())
     imp->warnings.push_back(std::to_string(dropped) + " symbols outside the image skipped");
   dbg::finishSymbols(*imp);
+  dbg::finishLines(*imp);
+  dbg::finishVarLocs(*imp);
   return imp;
 }
 

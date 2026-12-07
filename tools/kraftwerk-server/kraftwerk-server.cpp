@@ -138,6 +138,17 @@ static llvm::cl::opt<bool> noSystemDebugPaths(
     "no-system-debug-paths",
     llvm::cl::desc("do not look in /usr/lib/debug, the debuginfod cache or "
                    "_NT_SYMBOL_PATH"));
+static llvm::cl::list<std::string> symbolServers(
+    "symbol-server",
+    llvm::cl::desc("download missing PDBs from this symbol server URL when asked "
+                   "(opt-in; repeatable)"));
+static llvm::cl::list<std::string> debuginfodServers(
+    "debuginfod",
+    llvm::cl::desc("download missing DWARF by build id from this debuginfod URL when "
+                   "asked (opt-in; repeatable; 'env': DEBUGINFOD_URLS)"));
+static llvm::cl::opt<std::string> downloadDirOpt(
+    "download-dir",
+    llvm::cl::desc("where downloaded debug files go (default ~/.cache/kraftwerk/debug)"));
 static llvm::cl::opt<std::string> onePatchOut(
     "patch-out", llvm::cl::desc("with --patch: output path"));
 
@@ -427,6 +438,14 @@ json::Value debugInfoJson(Session &s) {
       o["uuid"] = loc.uuid;
   }
   o["identity"] = loc.identity();
+  // Where the missing file can be downloaded from (opt-in servers).
+  if (s.debugState() != "loaded") {
+    json::Array dl;
+    for (const DebugDownload &d : s.debugDownloads())
+      dl.push_back(d.url);
+    if (!dl.empty())
+      o["downloads"] = std::move(dl);
+  }
   if (std::string e = s.debugError(); !e.empty())
     o["error"] = e;
   if (auto imp = s.debugImport()) {
@@ -684,6 +703,9 @@ bool openSession(const std::string &path, std::string &err) {
 //===----------------------------------------------------------------------===//
 // Agent loop
 //===----------------------------------------------------------------------===//
+
+bool fetchToFile(const std::string &url, const std::string &path, DebugProgress *progress,
+                 std::string &error);
 
 struct Endpoint {
   std::string origin; // scheme://host:port
@@ -3187,8 +3209,28 @@ void addRoutes(httplib::Server &svr) {
     for (const Insn &in : listing)
       seq.push_back(&in);
     std::map<uint64_t, std::string> argNotes = callArgumentNotes(*s, seq);
-    for (const Insn &in : listing)
-      arr.push_back(insnJson(*s, in, comments, &argNotes));
+    std::string lastSource;
+    for (const Insn &in : listing) {
+      json::Value v = insnJson(*s, in, comments, &argNotes);
+      // Debug info: the source line where it changes ("src", full path
+      // in "srcPath").
+      if (auto src = s->sourceLineAt(in.addr)) {
+        std::string t = src->text();
+        if (t != lastSource)
+          if (json::Object *o = v.getAsObject()) {
+            (*o)["src"] = t;
+            (*o)["srcPath"] = src->path + ":" + std::to_string(src->line);
+          }
+        lastSource = t;
+      } else {
+        lastSource.clear();
+      }
+      // Debug info: variables that start living in a register here.
+      if (std::string rv = s->registerVarsAt(in.addr); !rv.empty())
+        if (json::Object *o = v.getAsObject())
+          (*o)["regVars"] = rv;
+      arr.push_back(std::move(v));
+    }
     sendJson(res, std::move(arr));
   });
 
@@ -3407,6 +3449,26 @@ void addRoutes(httplib::Server &svr) {
     bool force = o->getBoolean("force").value_or(false);
     std::thread([job, path, force] {
       job->error = job->session->loadDebugInfo(path, force, true, &job->progress);
+      job->done = true;
+    }).detach();
+    sendJson(res, json::Object{{"job", true}});
+  });
+  // POST /api/debuginfo/download -> {job: true}: downloads the missing
+  // debug file from the configured servers, then loads it (the same job
+  // as a load: poll GET /api/debuginfo/job).
+  svr.Post("/api/debuginfo/download", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<Session> s = state.current();
+    if (!s)
+      return sendError(res, "no binary open", 400);
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.debugLoad && !state.debugLoad->done && state.debugLoad->session == s)
+      return sendJson(res, json::Object{{"job", true}});
+    auto job = std::make_shared<DebugLoadJob>();
+    job->session = s;
+    job->started = std::chrono::steady_clock::now();
+    state.debugLoad = job;
+    std::thread([job] {
+      job->error = job->session->downloadDebugInfo(&job->progress);
       job->done = true;
     }).detach();
     sendJson(res, json::Object{{"job", true}});
@@ -4176,6 +4238,24 @@ void addRoutes(httplib::Server &svr) {
       json::Object d = demangledNames(o);
       if (!d.empty())
         o["demangled"] = std::move(d);
+      // Debug info: "file.c:12" per pseudo C line (by its address).
+      std::shared_ptr<Session> s = state.current();
+      if (!s || !s->debugImport())
+        return;
+      json::Object *pc = o.getObject("pseudoC");
+      const json::Array *addrs = pc ? pc->getArray("addrs") : nullptr;
+      if (!addrs)
+        return;
+      json::Array src;
+      bool any = false;
+      for (const json::Value &a : *addrs) {
+        auto addr = parseAddr(a.getAsString().value_or("").str());
+        auto l = addr && *addr ? s->sourceLineAt(*addr) : std::nullopt;
+        src.push_back(l ? l->text() : std::string());
+        any |= bool(l);
+      }
+      if (any)
+        (*pc)["src"] = std::move(src);
     };
     if (!job->stored.empty()) {
       auto v = json::parse(job->stored);
@@ -4617,6 +4697,68 @@ void addRoutes(httplib::Server &svr) {
 } // namespace
 
 namespace {
+/// Debug info downloads (Session::DebugOptions::fetch): GET `url` into
+/// `path`, following redirects; HTTP 200 only. Progress counts bytes.
+bool fetchToFile(const std::string &url, const std::string &path, DebugProgress *progress,
+                 std::string &error) {
+  std::error_code ec;
+  llvm::raw_fd_ostream out(path, ec);
+  if (ec) {
+    error = "cannot write " + path + ": " + ec.message();
+    return false;
+  }
+  Endpoint ep = splitEndpoint(url);
+  auto onChunk = [&](const char *data, size_t len) {
+    out.write(data, len);
+    if (progress)
+      progress->done += unsigned(len);
+    return !(progress && progress->cancelled());
+  };
+  int status = 0;
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+  if (isHttpsOrigin(ep.origin)) {
+    std::string body;
+    if (!runCurlRequest(url, "GET", "", nullptr, "*/*", 10, 3600, onChunk,
+                        [&] { return progress && progress->cancelled(); }, status, body, error))
+      return false;
+  } else
+#endif
+  {
+    auto cli = makeHttpClient(ep.origin, error);
+    if (!cli)
+      return false;
+    cli->set_connection_timeout(10);
+    cli->set_read_timeout(300);
+    cli->set_follow_location(true);
+    httplib::Headers headers{{"User-Agent", "kraftwerk"}};
+    auto res = cli->Get(
+        ep.prefix.empty() ? "/" : ep.prefix, headers,
+        [&](const httplib::Response &r) {
+          status = r.status;
+          if (progress && r.has_header("Content-Length"))
+            progress->total = unsigned(std::min<uint64_t>(
+                std::strtoull(r.get_header_value("Content-Length").c_str(), nullptr, 10), ~0u));
+          return status == 200;
+        },
+        [&](const char *data, size_t len) { return onChunk(data, len); });
+    if (!res && status != 200 && status != 0) {
+      error = "HTTP " + std::to_string(status);
+      return false;
+    }
+    if (!res) {
+      error = progress && progress->cancelled() ? "cancelled" : httplib::to_string(res.error());
+      return false;
+    }
+    status = res->status;
+  }
+  out.close();
+  if (status != 200) {
+    error = "HTTP " + std::to_string(status);
+    return false;
+  }
+  return true;
+}
+
 json::Object liftResultJson(const Job &job) {
     const LiftResult &r = job.result;
   json::Array diags;
@@ -4690,6 +4832,35 @@ int main(int argc, char **argv) {
     d.locate.debugDirs.assign(debugDirs.begin(), debugDirs.end());
     d.locate.symbolStores.assign(symbolStores.begin(), symbolStores.end());
     d.locate.systemPaths = !noSystemDebugPaths;
+    // Downloads: only from servers named on the command line.
+    d.symbolServers.assign(symbolServers.begin(), symbolServers.end());
+    for (const std::string &u : debuginfodServers) {
+      if (u != "env") {
+        d.debuginfodServers.push_back(u);
+        continue;
+      }
+      if (const char *env = std::getenv("DEBUGINFOD_URLS")) {
+        llvm::SmallVector<llvm::StringRef> urls;
+        llvm::StringRef(env).split(urls, ' ', -1, false);
+        for (llvm::StringRef x : urls)
+          d.debuginfodServers.push_back(x.str());
+      }
+    }
+    if (!d.symbolServers.empty() || !d.debuginfodServers.empty()) {
+      d.downloadDir = downloadDirOpt;
+      if (d.downloadDir.empty()) {
+        llvm::SmallString<256> home;
+        if (llvm::sys::path::cache_directory(home)) {
+          llvm::sys::path::append(home, "kraftwerk", "debug");
+          d.downloadDir = std::string(home);
+        }
+      }
+      if (!d.downloadDir.empty()) {
+        d.locate.symbolStores.push_back(d.downloadDir);
+        d.locate.debugDirs.push_back(d.downloadDir);
+      }
+      d.fetch = fetchToFile;
+    }
     Session::setDebugOptions(d);
   }
   BinaryImage::setPreferredSlice(sliceOpt);

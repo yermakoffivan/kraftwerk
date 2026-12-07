@@ -47,6 +47,7 @@ export function DebugInfoDialog() {
   };
   const load = (p?: string, force?: boolean) => run(() => api.loadDebugInfo(p, force, setProgress), 'Debug info loaded');
   const unload = () => run(() => api.unloadDebugInfo(), 'Debug info unloaded');
+  const download = () => run(() => api.downloadDebugInfo(setProgress), 'Debug info downloaded');
   const check = async () => {
     if (!path.trim()) return;
     try { setChecked(await api.checkDebugFile(path.trim())); setErr(''); }
@@ -116,6 +117,9 @@ export function DebugInfoDialog() {
           <button className="btn" onClick={decline} title="Don't ask again for this project">Not now</button>}
         <span style={{ flex: 1 }} />
         <button className="btn" onClick={close}>Close</button>
+        {!!info?.downloads?.length && !info.source && info.state !== 'loaded' &&
+          <button className="btn" disabled={busy} onClick={download}
+                  title={`Fetch it from ${info.downloads.join(' or ')} (a network download)`}>Download</button>}
         {info?.state === 'loaded'
           ? <><button className="btn" disabled={busy} onClick={() => load(info.loaded?.path)} title="Read the file again">Reload</button>
               <button className="btn" disabled={busy} onClick={unload} title="Drop names and starts from debug info; kept for this project">Unload</button></>

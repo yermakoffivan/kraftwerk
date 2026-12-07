@@ -9,6 +9,8 @@
 #include "kraftwerk/Service/Session.h"
 #include "kraftwerk/Support/Copyright.h"
 
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -118,6 +120,90 @@ std::optional<DebugImport::Symbol> Session::debugSymbolAt(uint64_t addr) const {
   return l->imp->symbols[it->second];
 }
 
+std::optional<Session::SourceLine> Session::sourceLineAt(uint64_t addr) const {
+  auto imp = debugImport();
+  if (!imp)
+    return std::nullopt;
+  auto l = imp->lineAt(addr);
+  if (!l)
+    return std::nullopt;
+  return SourceLine{imp->files[l->file], l->line};
+}
+
+std::string Session::registerVarsAt(uint64_t addr) const {
+  auto imp = debugImport();
+  if (!imp)
+    return "";
+  auto it = std::lower_bound(imp->varLocs.begin(), imp->varLocs.end(), addr,
+                             [](const DebugImport::VarLoc &v, uint64_t a) { return v.lo < a; });
+  std::string out;
+  for (; it != imp->varLocs.end() && it->lo == addr; ++it)
+    out += (out.empty() ? "" : ", ") + it->name + " in " + it->where;
+  return out;
+}
+
+std::string Session::SourceLine::text() const {
+  llvm::StringRef p(path);
+  size_t slash = p.find_last_of("/\\");
+  return (slash == llvm::StringRef::npos ? p : p.substr(slash + 1)).str() + ":" +
+         std::to_string(line);
+}
+
+std::vector<DebugDownload> Session::debugDownloads() const {
+  DebugOptions o = debugOptions();
+  DebugLocation loc = debugLocation();
+  if (loc.found || o.downloadDir.empty())
+    return {};
+  return service::debugDownloads(loc, o.symbolServers, o.debuginfodServers, o.downloadDir);
+}
+
+std::string Session::downloadDebugInfo(DebugProgress *progress) {
+  DebugOptions o = debugOptions();
+  if (debugLocation().found)
+    return loadDebugInfo("", false, true, progress);
+  std::vector<DebugDownload> from = debugDownloads();
+  if (from.empty())
+    return debugLocation().kind == DebugLocation::Kind::None
+               ? "the binary names no debug info"
+               : "nothing to download from: start the server with --symbol-server (PDB) or "
+                 "--debuginfod (DWARF by build id)";
+  if (!o.fetch)
+    return "downloads are not available here";
+  std::string errors;
+  for (const DebugDownload &d : from) {
+    if (progress)
+      progress->setPhase("downloading " + d.url, 0);
+    if (llvm::sys::fs::create_directories(llvm::sys::path::parent_path(d.path))) {
+      errors += "cannot create " + llvm::sys::path::parent_path(d.path).str() + "; ";
+      continue;
+    }
+    std::string part = d.path + ".part", err;
+    if (!o.fetch(d.url, part, progress, err)) {
+      llvm::sys::fs::remove(part);
+      if (progress && progress->cancelled())
+        return "cancelled";
+      errors += d.url + ": " + err + "; ";
+      continue;
+    }
+    // Keep only a file that belongs to the binary.
+    DebugCandidate c = checkDebugFile(debugLocation(), filePath, part);
+    if (!c.matches) {
+      llvm::sys::fs::remove(part);
+      errors += d.url + ": the file does not belong to the binary (" + c.note + "); ";
+      continue;
+    }
+    if (std::error_code ec = llvm::sys::fs::rename(part, d.path)) {
+      errors += "cannot store " + d.path + ": " + ec.message() + "; ";
+      continue;
+    }
+    locateDebug();
+    return loadDebugInfo("", false, true, progress);
+  }
+  if (errors.size() >= 2)
+    errors.resize(errors.size() - 2);
+  return "download failed: " + errors;
+}
+
 std::string Session::debugError() const {
   std::lock_guard<std::mutex> g(debugMu);
   return debugErr;
@@ -162,7 +248,7 @@ std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool
   }
   // The converted import from the project's cache while the debug file,
   // the binary and the converter stay the same.
-  constexpr int kDebugImportFormat = 1;
+  constexpr int kDebugImportFormat = 3;
   std::string key = file + "|" + fileStamp(file) + "|" + fileStamp(filePath) + "|" +
                     kraftwerk::kVersion + "|debug-format " + std::to_string(kDebugImportFormat) +
                     (loc.found ? "" : "|force");
@@ -171,6 +257,13 @@ std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool
     progress->setPhase("reading", 0);
   if (auto cached = cachedDebugImport(loc.identity(), key)) {
     imp = DebugImport::fromJson(*cached);
+    // Stale when a .dwo or .dwp it read (or did not find) changed.
+    if (imp)
+      for (const auto &[p, st] : imp->inputs)
+        if (fileStamp(p) != st) {
+          imp.reset();
+          break;
+        }
     if (imp)
       imp->cached = true;
   }

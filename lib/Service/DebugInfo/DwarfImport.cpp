@@ -20,13 +20,18 @@
 #include "llvm/DebugInfo/DWARF/DWARFContext.h"
 #include "llvm/DebugInfo/DWARF/DWARFDebugFrame.h"
 #include "llvm/DebugInfo/DWARF/DWARFDie.h"
+#include "llvm/DebugInfo/DWARF/DWARFLocationExpression.h"
 #include "llvm/DebugInfo/DWARF/DWARFUnit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Object/MachOUniversal.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/LEB128.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+
+#include <set>
 
 using namespace llvm;
 using namespace kraftwerk;
@@ -71,6 +76,28 @@ const char *nameOf(DWARFDie d) {
 }
 
 /// The address of a global's single-location expression, if it is one.
+/// A function's entry and extent: DW_AT_low_pc / high_pc, else its first
+/// DW_AT_ranges entry (clang's split DWARF, and functions in pieces).
+bool entryRange(DWARFDie d, uint64_t &lo, uint64_t &hi) {
+  uint64_t sec = 0;
+  if (d.getLowAndHighPC(lo, hi, sec))
+    return hi > lo;
+  if (!d.find(dwarf::DW_AT_ranges))
+    return false;
+  auto ranges = d.getAddressRanges();
+  if (!ranges) {
+    consumeError(ranges.takeError());
+    return false;
+  }
+  for (const DWARFAddressRange &r : *ranges)
+    if (r.HighPC > r.LowPC) {
+      lo = r.LowPC;
+      hi = r.HighPC;
+      return true;
+    }
+  return false;
+}
+
 std::optional<uint64_t> globalAddress(DWARFDie d) {
   auto loc = d.find(dwarf::DW_AT_location);
   if (!loc)
@@ -180,6 +207,62 @@ struct Base {
   uint32_t reg = 0;
   int64_t off = 0;
 };
+/// The register of a location that is one register (DW_OP_regN,
+/// DW_OP_regx).
+std::optional<uint32_t> registerOf(ArrayRef<uint8_t> b) {
+  if (b.size() == 1 && b[0] >= dwarf::DW_OP_reg0 && b[0] <= dwarf::DW_OP_reg31)
+    return b[0] - dwarf::DW_OP_reg0;
+  if (!b.empty() && b[0] == dwarf::DW_OP_regx) {
+    unsigned n = 0;
+    uint64_t r = decodeULEB128(b.data() + 1, &n, b.data() + b.size());
+    if (1 + n == b.size())
+      return uint32_t(r);
+  }
+  return std::nullopt;
+}
+
+/// A DWARF register number's name; 32-bit names for values of 4 bytes or
+/// less in 64-bit general registers.
+std::string dwarfRegName(BinaryImage::Arch arch, uint32_t r, uint64_t size) {
+  bool narrow = size && size <= 4;
+  switch (arch) {
+  case BinaryImage::Arch::X86_64: {
+    static const char *q[] = {"rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp"};
+    static const char *d[] = {"eax", "edx", "ecx", "ebx", "esi", "edi", "ebp", "esp"};
+    if (r < 8)
+      return narrow ? d[r] : q[r];
+    if (r < 16)
+      return "r" + std::to_string(r) + (narrow ? "d" : "");
+    if (r >= 17 && r <= 32)
+      return "xmm" + std::to_string(r - 17);
+    break;
+  }
+  case BinaryImage::Arch::X86_32: {
+    static const char *d[] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
+    if (r < 8)
+      return d[r];
+    if (r >= 21 && r <= 28)
+      return "xmm" + std::to_string(r - 21);
+    break;
+  }
+  case BinaryImage::Arch::AArch64:
+    if (r <= 30)
+      return (narrow ? "w" : "x") + std::to_string(r);
+    if (r == 31)
+      return "sp";
+    if (r >= 64 && r <= 95)
+      return "v" + std::to_string(r - 64);
+    break;
+  case BinaryImage::Arch::ARM:
+    if (r <= 15)
+      return "r" + std::to_string(r);
+    break;
+  default:
+    break;
+  }
+  return "reg" + std::to_string(r);
+}
+
 std::optional<Base> singleBase(ArrayRef<uint8_t> b, bool isFrameBase) {
   if (b.empty())
     return std::nullopt;
@@ -224,6 +307,9 @@ struct DwarfTypes {
   std::map<uint64_t, uint64_t> aligns;
   bool indexed = false;
   std::map<std::pair<std::string, std::string>, DWARFDie> defs; // (kw, name)
+  /// The units with their DIEs: a split unit's .dwo unit instead of its
+  /// skeleton.
+  std::vector<DWARFUnit *> units = {};
 
   static std::string kwOf(dwarf::Tag t) {
     return t == dwarf::DW_TAG_union_type ? "union"
@@ -258,9 +344,9 @@ struct DwarfTypes {
       return d;
     if (!indexed) {
       indexed = true;
-      for (const auto &cu : ctx.compile_units())
-        for (const DWARFDebugInfoEntry &e : cu->dies()) {
-          DWARFDie x(cu.get(), &e);
+      for (DWARFUnit *u : units)
+        for (const DWARFDebugInfoEntry &e : u->dies()) {
+          DWARFDie x(u, &e);
           dwarf::Tag t = x.getTag();
           if ((t == dwarf::DW_TAG_structure_type || t == dwarf::DW_TAG_class_type ||
                t == dwarf::DW_TAG_union_type || t == dwarf::DW_TAG_enumeration_type) &&
@@ -576,8 +662,17 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
     error = "a relocatable object: its DWARF addresses are section offsets, not the image's";
     return std::nullopt;
   }
+  // Split DWARF: a .dwp beside the debug file or the binary.
+  std::string dwp;
+  std::vector<std::string> dwpPlaces;
+  for (StringRef base : {path, binaryPath})
+    if (!base.empty()) {
+      dwpPlaces.push_back(base.str() + ".dwp");
+      if (dwp.empty() && sys::fs::exists(dwpPlaces.back()))
+        dwp = dwpPlaces.back();
+    }
   std::unique_ptr<DWARFContext> ctx = DWARFContext::create(
-      **obj, DWARFContext::ProcessDebugRelocations::Process, nullptr, "",
+      **obj, DWARFContext::ProcessDebugRelocations::Process, nullptr, dwp,
       [](Error e) { consumeError(std::move(e)); }, [](Error e) { consumeError(std::move(e)); });
   DebugImport imp;
   imp.kind = "dwarf";
@@ -585,6 +680,56 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
   uint64_t ptrSize = image.arch() == BinaryImage::Arch::X86_32 || image.arch() == BinaryImage::Arch::ARM ? 4 : 8;
   dbg::TypeSink sink(platform, imp);
   DwarfTypes types{*ctx, sink, ptrSize, {}, {}, false, {}};
+  // Each unit with its DIEs. A skeleton unit (DWARF 5 split, or the GNU
+  // extension) points at its .dwo: in the .dwp, at DW_AT_comp_dir +
+  // DW_AT_dwo_name, or by its file name beside the binary; LLVM checks
+  // the DWO id.
+  unsigned split = 0;
+  std::vector<std::string> missingDwo;
+  std::set<std::string> looked; // .dwo/.dwp places, for the cache
+  for (const auto &cu : ctx->compile_units()) {
+    DWARFDie top = cu->getUnitDIE();
+    const char *dwoName = top ? dwarf::toString(top.find({dwarf::DW_AT_dwo_name, dwarf::DW_AT_GNU_dwo_name}), nullptr)
+                              : nullptr;
+    if (!dwoName) {
+      types.units.push_back(cu.get());
+      continue;
+    }
+    ++split;
+    SmallString<256> alt(sys::path::parent_path(binaryPath.empty() ? path : binaryPath));
+    sys::path::append(alt, sys::path::filename(dwoName));
+    SmallString<256> named;
+    if (sys::path::is_relative(dwoName))
+      if (const char *dir = dwarf::toString(top.find(dwarf::DW_AT_comp_dir), nullptr))
+        named = dir;
+    sys::path::append(named, dwoName);
+    looked.insert(std::string(named));
+    looked.insert(std::string(alt));
+    DWARFDie full = cu->getNonSkeletonUnitDIE(/*ExtractUnitDIEOnly=*/false, alt);
+    if (full && full.getDwarfUnit()->isDWOUnit()) {
+      types.units.push_back(full.getDwarfUnit());
+    } else {
+      missingDwo.push_back(dwoName);
+      types.units.push_back(cu.get());
+    }
+  }
+  if (split)
+    looked.insert(dwpPlaces.begin(), dwpPlaces.end());
+  for (const std::string &p : looked)
+    imp.inputs.push_back({p, fileStamp(p)});
+  if (!dwp.empty())
+    imp.source += " + " + dwp;
+  else if (split > missingDwo.size())
+    imp.source += " + " + std::to_string(split - missingDwo.size()) + " .dwo";
+  if (!missingDwo.empty()) {
+    std::string names;
+    for (size_t i = 0; i < missingDwo.size() && i < 3; ++i)
+      names += (i ? ", " : "") + missingDwo[i];
+    imp.warnings.push_back(std::to_string(missingDwo.size()) + " of " + std::to_string(split) +
+                           " split units not found (" + names +
+                           (missingDwo.size() > 3 ? ", ..." : "") +
+                           "): put the .dwo files or the .dwp beside the binary");
+  }
   // CFI for stack variables: the debug file's, then the binary's (a split
   // debug file keeps .eh_frame as NOBITS).
   Frames frames;
@@ -635,15 +780,53 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
           work.push_back(c);
           continue;
         }
-        if (t != dwarf::DW_TAG_variable)
+        bool param = t == dwarf::DW_TAG_formal_parameter;
+        if (t != dwarf::DW_TAG_variable && !param)
           continue;
-        auto a = c.find(dwarf::DW_AT_location);
-        auto blk = a ? a->getAsBlock() : std::nullopt;
-        if (!blk)
-          continue; // none, or a location list: no single stack home
-        auto loc = singleBase(*blk, false);
-        if (!loc)
+        if (!c.find(dwarf::DW_AT_location))
           continue;
+        auto locs = c.getLocations(dwarf::DW_AT_location);
+        if (!locs) {
+          consumeError(locs.takeError());
+          continue;
+        }
+        const char *vn = c.getShortName();
+        uint64_t vsize = 0;
+        if (auto f = c.findRecursively(dwarf::DW_AT_type))
+          if (DWARFDie ty = c.getAttributeValueAsReferencedDie(*f))
+            vsize = ty.getTypeSize(ptrSize).value_or(0);
+        // Register ranges (optimized code), and the stack home: the same
+        // memory location in every entry, and never a register (as for
+        // PDB S_LOCAL ranges).
+        std::optional<Base> loc;
+        bool conflict = false;
+        for (const DWARFLocationExpression &l : *locs) {
+          ArrayRef<uint8_t> e(l.Expr);
+          if (auto reg = registerOf(e)) {
+            conflict = true;
+            if (!vn)
+              continue;
+            std::string where = dwarfRegName(image.arch(), *reg, vsize);
+            if (l.Range) {
+              imp.varLocs.push_back({l.Range->LowPC, l.Range->HighPC, vn, where});
+            } else if (auto scope = d.getAddressRanges()) {
+              for (const DWARFAddressRange &r : *scope)
+                imp.varLocs.push_back({r.LowPC, r.HighPC, vn, where});
+            } else {
+              consumeError(scope.takeError());
+            }
+            continue;
+          }
+          auto b = singleBase(e, false);
+          if (!b)
+            continue; // a constant, an entry value: not a home
+          if (!loc)
+            loc = b;
+          else if (loc->reg != b->reg || loc->off != b->off)
+            conflict = true;
+        }
+        if (param || !loc || conflict)
+          continue; // parameters are named by the prototype
         std::optional<int64_t> at;
         if (loc->reg == ~0u) { // DW_OP_fbreg
           if (fb && fb->cfa)
@@ -671,7 +854,7 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
   // Units twice: functions and globals, then the remaining named types.
   if (progress)
     progress->setPhase("functions", ctx->getNumCompileUnits());
-  for (const auto &cu : ctx->compile_units()) {
+  for (DWARFUnit *u : types.units) {
     if (progress) {
       if (progress->cancelled()) {
         error = "cancelled";
@@ -679,14 +862,14 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
       }
       ++progress->done;
     }
-    for (const DWARFDebugInfoEntry &e : cu->dies()) {
-      DWARFDie d(cu.get(), &e);
+    for (const DWARFDebugInfoEntry &e : u->dies()) {
+      DWARFDie d(u, &e);
       dwarf::Tag tag = d.getTag();
       if (tag == dwarf::DW_TAG_subprogram) {
         if (d.find(dwarf::DW_AT_declaration))
           continue;
-        uint64_t lo = 0, hi = 0, sec = 0;
-        if (!d.getLowAndHighPC(lo, hi, sec) || hi <= lo)
+        uint64_t lo = 0, hi = 0;
+        if (!entryRange(d, lo, hi))
           continue;
         const char *n = nameOf(d);
         if (!n)
@@ -719,6 +902,33 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
       }
     }
   }
+  // Source lines from each unit's line table.
+  {
+    dbg::FileTable fileIndex{imp, {}};
+    for (const auto &cu : ctx->compile_units()) {
+      const DWARFDebugLine::LineTable *lt = ctx->getLineTableForUnit(cu.get());
+      if (!lt)
+        continue;
+      std::map<uint64_t, uint32_t> fileOf;
+      for (const DWARFDebugLine::Row &row : lt->Rows) {
+        uint64_t a = row.Address.Address;
+        if (row.EndSequence) {
+          imp.lines.push_back({a, 0, 0});
+          continue;
+        }
+        auto it = fileOf.find(row.File);
+        if (it == fileOf.end()) {
+          std::string name;
+          if (!lt->getFileNameByIndex(row.File, cu->getCompilationDir(),
+                                      DILineInfoSpecifier::FileLineInfoKind::AbsoluteFilePath,
+                                      name))
+            name = "?";
+          it = fileOf.emplace(row.File, fileIndex(name)).first;
+        }
+        imp.lines.push_back({a, it->second, row.Line});
+      }
+    }
+  }
   if (imp.symbols.empty())
     imp.warnings.push_back("no functions or globals with addresses in the DWARF");
   if (unplaced)
@@ -727,7 +937,7 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
   // Named types nothing above referred to (the Types pane shows them all).
   if (progress)
     progress->setPhase("types", ctx->getNumCompileUnits());
-  for (const auto &cu : ctx->compile_units()) {
+  for (DWARFUnit *u : types.units) {
     if (progress) {
       if (progress->cancelled()) {
         error = "cancelled";
@@ -735,8 +945,8 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
       }
       ++progress->done;
     }
-    for (const DWARFDebugInfoEntry &e : cu->dies()) {
-      DWARFDie d(cu.get(), &e);
+    for (const DWARFDebugInfoEntry &e : u->dies()) {
+      DWARFDie d(u, &e);
       dwarf::Tag t = d.getTag();
       if ((t == dwarf::DW_TAG_structure_type || t == dwarf::DW_TAG_class_type ||
            t == dwarf::DW_TAG_union_type || t == dwarf::DW_TAG_enumeration_type ||

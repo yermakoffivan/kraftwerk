@@ -13,6 +13,8 @@ type Row =
   | { t: 'insn'; insn: Insn; idx: number }
   | { t: 'head'; addr: string; name: string }
   | { t: 'label'; addr: string; name: string; func?: boolean }
+  | { t: 'src'; addr: string; text: string; path: string }
+  | { t: 'vars'; addr: string; text: string }
   | { t: 'blank' };
 
 const TOKEN = /(\[|\]|\+|-|\*|,|:|\s+|0x[0-9a-fA-F]+|\b(?:byte|word|dword|qword|tbyte|xmmword|ymmword|zmmword|ptr|far|near)\b|\b[a-z][a-z0-9]*\b|[^\s[\]+\-*,:]+)/gi;
@@ -229,6 +231,8 @@ export function DisasmPane() {
       } else if (jumpTargets.has(x.addr)) {
         out.push({ t: 'label', addr: x.addr, name: 'loc_' + big(x.addr).toString(16) });
       }
+      if (x.src) out.push({ t: 'src', addr: x.addr, text: x.src, path: x.srcPath ?? x.src });
+      if (x.regVars) out.push({ t: 'vars', addr: x.addr, text: x.regVars });
       out.push({ t: 'insn', insn: x, idx });
       if (x.kind === 'ret' || x.kind === 'jump' || x.kind === 'ijump') out.push({ t: 'blank' });
     });
@@ -344,6 +348,18 @@ export function DisasmPane() {
                 <div key={'h' + r.addr} style={style} className="vrow d-func-head">
                   {addrCell(r.addr)}{'  '}
                   ; ═════════════ S U B R O U T I N E ═════════════  {r.name}
+                </div>
+              );
+            if (r.t === 'src')
+              return (
+                <div key={'s' + r.addr} style={style} className="vrow" title={r.path}>
+                  {addrCell(r.addr)}{'  '}<span className="d-src">; {r.text}</span>
+                </div>
+              );
+            if (r.t === 'vars')
+              return (
+                <div key={'v' + r.addr} style={style} className="vrow" title="debug info: where variables live from here">
+                  {addrCell(r.addr)}{'  '}<span className="d-arg">; {r.text}</span>
                 </div>
               );
             if (r.t === 'label')

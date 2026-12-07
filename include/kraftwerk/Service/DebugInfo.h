@@ -12,6 +12,7 @@
 
 #include "llvm/ADT/StringRef.h"
 
+#include "llvm/ADT/StringMap.h"
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -93,6 +94,19 @@ DebugCandidate checkDebugFile(const DebugLocation &loc, llvm::StringRef binaryPa
 /// then the age in hex ("5A085BE78395EC6F4C4C44205044422E1").
 std::string pdbStoreKey(const DebugLocation &loc);
 
+/// Where the binary's missing debug file can be downloaded from, and where
+/// it is stored so that the locator finds it: a PDB from symbol servers
+/// (URL/name.pdb/KEY/name.pdb into DIR in the symsrv layout), DWARF by
+/// build id from debuginfod servers (URL/buildid/ID/debuginfo into
+/// DIR/.build-id/xx/rest.debug). Empty when there is nothing to ask for.
+struct DebugDownload {
+  std::string url, path;
+};
+std::vector<DebugDownload> debugDownloads(const DebugLocation &loc,
+                                          const std::vector<std::string> &symbolServers,
+                                          const std::vector<std::string> &debuginfodServers,
+                                          llvm::StringRef dir);
+
 /// What was taken from a debug file, independent of PDB or DWARF (and
 /// cacheable). Addresses are the image's.
 struct DebugImport {
@@ -110,6 +124,28 @@ struct DebugImport {
   /// Functions and globals, sorted by address, one per address.
   std::vector<Symbol> symbols;
   std::vector<std::string> warnings;
+  /// Source lines (phase 6): source files, and rows sorted by address;
+  /// a row holds from its address to the next one. `line` 0 marks code
+  /// without a source line (the end of a sequence, compiler-made code).
+  std::vector<std::string> files;
+  struct Line {
+    uint64_t addr = 0;
+    uint32_t file = 0, line = 0;
+  };
+  std::vector<Line> lines;
+  /// Variables and parameters held in a register over [lo, hi)
+  /// (optimized code): "i" in "edi". Sorted by lo.
+  struct VarLoc {
+    uint64_t lo = 0, hi = 0;
+    std::string name, where;
+  };
+  std::vector<VarLoc> varLocs;
+  /// The source line of `addr`: its file (index into `files`) and line.
+  std::optional<Line> lineAt(uint64_t addr) const;
+  /// Other files the import read or looked for (.dwo, .dwp) with their
+  /// stamp then ("" absent): a cached import is used only while they
+  /// are the same.
+  std::vector<std::pair<std::string, std::string>> inputs;
   /// Read from the project's cache (Session), not from the file.
   bool cached = false;
   unsigned functions() const;
@@ -148,6 +184,9 @@ std::optional<DebugImport> importDebugInfo(const DebugLocation &loc, llvm::Strin
                                            llvm::StringRef binaryPath = "",
                                            DebugProgress *progress = nullptr);
 
+/// "size:mtime" of a file ("" if it cannot be read).
+std::string fileStamp(llvm::StringRef path);
+
 namespace dbg {
 std::optional<DebugImport> importPdb(llvm::StringRef path, const BinaryImage &image,
                                      const TypeLibrary *platform, std::string &error,
@@ -158,6 +197,23 @@ std::optional<DebugImport> importDwarf(llvm::StringRef path, const BinaryImage &
 /// Sorts by address and keeps one symbol per address (functions first,
 /// then the first name seen).
 void finishSymbols(DebugImport &imp);
+/// Sorts the line rows by address; the last row at an address wins, runs
+/// of the same file and line become one row.
+void finishLines(DebugImport &imp);
+/// Sorts the register ranges and joins adjacent ranges of the same
+/// variable in the same register.
+void finishVarLocs(DebugImport &imp);
+/// Interns source file names for `imp.files`.
+struct FileTable {
+  DebugImport &imp;
+  llvm::StringMap<uint32_t> index;
+  uint32_t operator()(llvm::StringRef name) {
+    auto [it, fresh] = index.try_emplace(name, uint32_t(imp.files.size()));
+    if (fresh)
+      imp.files.push_back(name.str());
+    return it->second;
+  }
+};
 } // namespace dbg
 
 } // namespace kraftwerk::service

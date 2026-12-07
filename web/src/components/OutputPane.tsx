@@ -207,6 +207,7 @@ export function OutputPane() {
         <PseudoCMissing />
       ) : (
         <CodeView text={v.text} addrs={v.addrs} language={lang}
+                  srcLines={tab === 'c' && !sc ? r.pseudoC?.src : undefined}
                   highlight={cursor !== null ? hex(cursor) : null}
                   onAddrClick={(a) => navigate(big(a), false)}
                   funcLinks={tab === 'c' ? funcLinks : undefined}

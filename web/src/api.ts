@@ -36,6 +36,8 @@ export interface DebugInfo {
   identity: string;
   /** Why the last load failed. */
   error?: string;
+  /** Where the missing file can be downloaded from (servers given to the server). */
+  downloads?: string[];
   /** What is loaded. */
   loaded?: { source: string; path: string; functions: number; globals: number; cached?: boolean; warnings: string[] };
 }
@@ -58,6 +60,10 @@ export interface Insn {
   label?: string; comment?: string;
   /** The call argument this instruction sets ("dwShareMode = FILE_SHARE_READ"). */
   argNote?: string;
+  /** Debug info: the source line starting here ("file.c:12"; srcPath in full). */
+  src?: string; srcPath?: string;
+  /** Debug info: variables that start living in a register here ("i in edi"). */
+  regVars?: string;
   /** Demangled forms of targetName, refName and label (C++ names only). */
   targetDemangled?: string; refDemangled?: string; labelDemangled?: string;
 }
@@ -68,7 +74,7 @@ export interface LiftResult {
   mach: TextView; llvm: TextView; llvmOpt: TextView; asm: TextView;
   /** Pseudo C of the C view (empty without an ABI). */
   /** `variables`: its parameters and locals as shown (the ones n renames). */
-  pseudoC?: TextView & { variables?: string[] };
+  pseudoC?: TextView & { variables?: string[]; /** debug info: "file.c:12" per line */ src?: string[] };
   diagnostics: Diagnostic[];
   stats: { iterations: number; tables: number; constantTargets: number; foldedBranches: number; revoked: number; provenBranches?: number; unresolved?: number };
   resolution?: Resolution | null;
@@ -248,6 +254,15 @@ export const api = {
   loadDebugInfo: async (path?: string, force?: boolean,
                         onProgress?: (p: DebugLoadProgress) => void): Promise<DebugInfo> => {
     await req<{ job: boolean }>('POST', '/api/debuginfo/load', { path, force });
+    return api.debugLoadDone(onProgress);
+  },
+  /** Downloads the missing debug file from the configured servers, then loads it. */
+  downloadDebugInfo: async (onProgress?: (p: DebugLoadProgress) => void): Promise<DebugInfo> => {
+    await req<{ job: boolean }>('POST', '/api/debuginfo/download', {});
+    return api.debugLoadDone(onProgress);
+  },
+  /** Follows the debug info job to its end. */
+  debugLoadDone: async (onProgress?: (p: DebugLoadProgress) => void): Promise<DebugInfo> => {
     for (;;) {
       const j = await req<DebugLoadJob>('GET', '/api/debuginfo/job');
       if (j.done) {

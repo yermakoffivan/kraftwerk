@@ -223,6 +223,9 @@ function nameDecorations(
 export interface CodeViewProps {
   text: string;
   addrs?: string[];
+  /** Debug info: the source line of each line ("file.c:12"), shown in a
+   *  gutter where it changes. */
+  srcLines?: string[];
   language: Extension;
   highlight?: string | null;     // hex address
   onAddrClick?: (hex: string) => void;
@@ -249,7 +252,7 @@ export interface CodeViewProps {
   onCursorLine?: (line: number) => void;
 }
 
-export function CodeView({ text, addrs, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, demangled, onFuncClick, showLineNumbers = true, marks, lineBadges, onRenameWord, scrollToLine, onCursorLine }: CodeViewProps) {
+export function CodeView({ text, addrs, srcLines, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, demangled, onFuncClick, showLineNumbers = true, marks, lineBadges, onRenameWord, scrollToLine, onCursorLine }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
@@ -343,6 +346,20 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, funcLi
         },
       }));
     }
+    if (srcLines?.some((x) => x)) {
+      // Only where the source line changes from the line above.
+      const shown = srcLines.map((x, i) => (x && x !== srcLines[i - 1] ? x : ''));
+      const widest = shown.reduce((a, b) => (b.length > a.length ? b : a), '');
+      exts.push(gutter({
+        class: 'cm-src-gutter',
+        lineMarker(v, line) {
+          const n = v.state.doc.lineAt(line.from).number;
+          const t = shown[n - 1];
+          return t ? new AddrMarker(t) : null;
+        },
+        initialSpacer: () => new AddrMarker(widest),
+      }));
+    }
     if (marks?.length) exts.push(markDecorations(marks));
     if (funcLinks?.size || demangled?.size)
       exts.push(nameDecorations(funcLinks?.size ? funcLinks : undefined, demangled?.size ? demangled : undefined,
@@ -354,7 +371,7 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, funcLi
     if (highlight) v.dispatch({ effects: setHighlight.of(highlight) });
     return () => { v.destroy(); view.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, addrs, language, showLineNumbers, marks, lineBadges, funcLinks, currentFuncAddr, localVars, demangled]);
+  }, [text, addrs, srcLines, language, showLineNumbers, marks, lineBadges, funcLinks, currentFuncAddr, localVars, demangled]);
 
   useEffect(() => {
     const v = view.current;

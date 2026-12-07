@@ -23,6 +23,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -212,6 +213,15 @@ public:
   struct DebugOptions {
     DebugMode mode = DebugMode::Ask;
     LocateOptions locate;
+    /// Downloads (opt-in: none without servers): PDB symbol servers,
+    /// debuginfod servers, the directory they are stored in (searched by
+    /// the locator) and the HTTP client (the server's) that fetches `url`
+    /// into `path`.
+    std::vector<std::string> symbolServers, debuginfodServers;
+    std::string downloadDir;
+    std::function<bool(const std::string &url, const std::string &path, DebugProgress *progress,
+                       std::string &error)>
+        fetch;
   };
   static void setDebugOptions(const DebugOptions &o);
   static DebugOptions debugOptions();
@@ -237,6 +247,11 @@ public:
   /// converted import is cached in the project database (table
   /// debug_import) while the debug file, the binary and Kraftwerk stay the
   /// same.
+  /// Where the missing debug file can be downloaded from (empty: nothing
+  /// to download, or no server configured).
+  std::vector<DebugDownload> debugDownloads() const;
+  /// Downloads the debug file from the configured servers, then loads it.
+  std::string downloadDebugInfo(DebugProgress *progress = nullptr);
   std::string loadDebugInfo(const std::string &path = "", bool force = false,
                             bool remember = true, DebugProgress *progress = nullptr);
   /// Drops the debug info; `remember` keeps "not now" in the project.
@@ -248,6 +263,18 @@ public:
   std::shared_ptr<const DebugImport> debugImport() const;
   /// The debug symbol starting at `addr`.
   std::optional<DebugImport::Symbol> debugSymbolAt(uint64_t addr) const;
+  /// The loaded debug info's source line of `addr`: the file's path and
+  /// the line.
+  struct SourceLine {
+    std::string path;
+    uint32_t line = 0;
+    /// "file.c:12" (the file name without its directory).
+    std::string text() const;
+  };
+  std::optional<SourceLine> sourceLineAt(uint64_t addr) const;
+  /// Debug info: the variables that start living in a register at `addr`
+  /// ("i in edi, p in rsi"; empty if none).
+  std::string registerVarsAt(uint64_t addr) const;
 
 private:
   void locateDebug();

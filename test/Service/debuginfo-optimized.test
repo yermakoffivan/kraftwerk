@@ -1,0 +1,19 @@
+# Debug info, phase 6 (docs/debuginfo-design.md): variables of optimized
+# code held in registers (DWARF location lists and DW_OP_reg, PDB
+# S_DEFRANGE_REGISTER), shown in the listing where their range starts.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/optimized.c -o %t/o.so
+# RUN: kraftwerk-server %t/o.so --tool=disassemble --tool-args='{"addr":"sum_list","count":14}' | FileCheck %s --check-prefixes=CHECK,DWARF
+# RUN: clang --target=x86_64-pc-windows-msvc -O2 -g -gcodeview -c %S/../Inputs/optimized.c -o %t/o.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/o.obj /out:%t/o.exe /pdb:%t/o.pdb
+# RUN: kraftwerk-server %t/o.exe --debug-info=auto --tool=disassemble --tool-args='{"addr":"sum_list","count":14}' | FileCheck %s
+# A cached reopen keeps them.
+# RUN: kraftwerk-server %t/o.exe --debug-info=auto --tool=disassemble --tool-args='{"addr":"sum_list","count":14}' | FileCheck %s
+
+# The parameters in the argument registers at the entry (SysV: rdi, esi;
+# Windows x64: rcx, edx); an int in a 32-bit register name.
+# CHECK:      sum_list:
+# CHECK-NEXT:   ; optimized.c:5
+# CHECK-NEXT:   ; head in [[HEAD:r[a-z]+]], it in [[HEAD]], limit in e{{[a-z]+}}
+# CHECK-NEXT:   0x
+# DWARF:        ; total in e{{[a-z]+}}

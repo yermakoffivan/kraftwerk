@@ -177,10 +177,22 @@ std::string disasmLines(ToolContext &ctx, uint64_t addr, unsigned count,
   for (const Insn &in : listing)
     seq.push_back(&in);
   std::map<uint64_t, std::string> args = callArgumentNotes(ctx.session, seq);
+  std::string lastSource;
   for (const Insn &in : listing) {
     std::string label = ctx.session.nameAt(in.addr);
     if (!label.empty())
       os << label << ":\n";
+    // Debug info source lines, where the line changes.
+    if (auto src = ctx.session.sourceLineAt(in.addr)) {
+      std::string t = src->text();
+      if (t != lastSource)
+        os << "  ; " << t << "\n";
+      lastSource = t;
+    } else {
+      lastSource.clear();
+    }
+    if (std::string v = ctx.session.registerVarsAt(in.addr); !v.empty())
+      os << "  ; " << v << "\n";
     os << "  " << hex(in.addr) << "  " << in.text;
     std::string note;
     if (in.target) {
@@ -659,10 +671,16 @@ std::vector<Tool> makeTools() {
                  os << "  found: " << (loc.found ? *loc.found : std::string("nothing")) << "\n";
                  if (std::string e = ctx.session.debugError(); !e.empty())
                    os << "  load failed: " << e << "\n";
+                 if (ctx.session.debugState() != "loaded")
+                   for (const DebugDownload &d : ctx.session.debugDownloads())
+                     os << "  can download: " << d.url << "\n";
                  if (auto imp = ctx.session.debugImport()) {
                    os << "  loaded: " << imp->source << ": " << imp->functions() << " functions, "
                       << imp->globals() << " globals"
                       << (imp->cached ? " (from the project's cache)" : "") << "\n";
+                   if (!imp->lines.empty())
+                     os << "  source lines: " << imp->lines.size() << " rows in "
+                        << imp->files.size() << " files\n";
                    for (const std::string &w : imp->warnings)
                      os << "  warning: " << w << "\n";
                  }
@@ -693,6 +711,25 @@ std::vector<Tool> makeTools() {
                  for (const std::string &w : imp->warnings)
                    out += "warning: " + w + "\n";
                  return out;
+               }});
+
+  t.push_back({"download_debug_info",
+               "Download the binary's missing debug file from the symbol or "
+               "debuginfod servers the user configured (debug_info lists "
+               "them as 'can download'), then load it. A network fetch: only "
+               "when the user asked for it in this conversation ('user_asked').",
+               schema({{"user_asked", prop("boolean", "the user asked for the download")}}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 if (!a.getBoolean("user_asked").value_or(false))
+                   return std::string("downloading fetches from the network: ask the user first, "
+                                      "then call with user_asked\n");
+                 std::string err = ctx.session.downloadDebugInfo();
+                 if (!err.empty())
+                   return "error: " + err + "\n";
+                 auto imp = ctx.session.debugImport();
+                 return "downloaded and loaded " + imp->source + ": " +
+                        std::to_string(imp->functions()) + " functions, " +
+                        std::to_string(imp->globals()) + " globals\n";
                }});
 
   t.push_back({"unload_debug_info",

@@ -1,0 +1,49 @@
+# Debug info, phase 6 (docs/debuginfo-design.md): opt-in downloads. With
+# --symbol-server (PDB, symsrv layout) or --debuginfod (DWARF by build id)
+# a missing debug file can be fetched when the user asks; it is stored in
+# --download-dir, checked against the binary, and found there afterwards.
+# A local HTTP server (Inputs/serve.py) stands in for the servers.
+# RUN: rm -rf %t && mkdir -p %t/b %t/other
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/b/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/b/x.obj /out:%t/b/x.exe /pdb:%t/b/x.pdb
+# RUN: mv %t/b/x.pdb %t/served.pdb
+# Another build's PDB under the same name.
+# RUN: clang --target=x86_64-pc-windows-msvc -O2 -g -gcodeview -c %S/../Inputs/optimized.c -o %t/other/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/other/x.obj /out:%t/other/x.exe /pdb:%t/other/x.pdb
+
+# Without a server nothing is offered.
+# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --tool=debug_info | FileCheck %s --check-prefix=NOSERVER
+# NOSERVER: found: nothing
+# NOSERVER-NOT: can download
+# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=NOTHING
+# NOTHING: error: nothing to download from: start the server with --symbol-server
+
+# With one: where it would come from; the agent asks the user first.
+# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=http://127.0.0.1:9/sym --download-dir=%t/dl --tool=debug_info | FileCheck %s --check-prefix=OFFER
+# OFFER: can download: http://127.0.0.1:9/sym/x.pdb/{{[0-9A-F]+}}/x.pdb
+# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=http://127.0.0.1:9/sym --download-dir=%t/dl --tool=download_debug_info | FileCheck %s --check-prefix=ASK
+# ASK: ask the user first
+
+# Not on the server; another build's file: nothing is kept.
+# RUN: %python %S/../Inputs/serve.py -- kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=http://127.0.0.1:{PORT}/sym --download-dir=%t/dl --tool=download_debug_info --tool-args='{"user_asked":true}' 2>&1 | FileCheck %s --check-prefix=NOTFOUND
+# NOTFOUND: GET /sym/x.pdb/{{[0-9A-F]+}}/x.pdb
+# NOTFOUND: error: download failed: http://127.0.0.1:{{[0-9]+}}/sym/x.pdb/{{.*}}: HTTP 404
+# RUN: %python %S/../Inputs/serve.py --map /x.pdb=%t/other/x.pdb -- kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=http://127.0.0.1:{PORT}/sym --download-dir=%t/dl --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=WRONG
+# WRONG: error: download failed: {{.*}}: the file does not belong to the binary
+# RUN: not ls %t/dl/x.pdb/*/x.pdb
+
+# The right file: stored in the symsrv layout and loaded.
+# RUN: %python %S/../Inputs/serve.py --map /x.pdb=%t/served.pdb -- kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=http://127.0.0.1:{PORT}/sym --download-dir=%t/dl --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=GOT
+# GOT: downloaded and loaded PDB: {{.*}}dl{{[/\\]}}x.pdb{{[/\\]}}{{[0-9A-F]+}}{{[/\\]}}x.pdb: 8 functions, 2 globals
+# Found there on the next open (no server needed).
+# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-store=%t/dl --tool=debug_info | FileCheck %s --check-prefix=STORED
+# STORED: debug info: PDB (loaded)
+
+# DWARF by build id from debuginfod.
+# RUN: clang --target=x86_64-linux-gnu -O1 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--build-id=sha1 %S/../Inputs/debuginfo.c -o %t/b/x.so
+# RUN: llvm-objcopy --only-keep-debug %t/b/x.so %t/x.debug
+# RUN: llvm-objcopy --strip-debug %t/b/x.so
+# RUN: kraftwerk-server %t/b/x.so --no-system-debug-paths --debuginfod=http://127.0.0.1:9 --download-dir=%t/dl --tool=debug_info | FileCheck %s --check-prefix=DOFFER
+# DOFFER: can download: http://127.0.0.1:9/buildid/{{[0-9a-f]+}}/debuginfo
+# RUN: %python %S/../Inputs/serve.py --map /debuginfo=%t/x.debug -- kraftwerk-server %t/b/x.so --no-system-debug-paths --debuginfod=http://127.0.0.1:{PORT} --download-dir=%t/dl --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=DGOT
+# DGOT: downloaded and loaded DWARF: {{.*}}dl{{[/\\]}}.build-id{{[/\\]}}{{[0-9a-f]+}}{{[/\\]}}{{[0-9a-f]+}}.debug: 7 functions, 2 globals

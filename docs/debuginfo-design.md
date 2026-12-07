@@ -1,6 +1,6 @@
 # Debug info: PDB and DWARF (plan)
 
-Status: phases 1-5 done (2026-12-07); phase 6 open. Read
+Status: phases 1-6 done (2026-12-07). Read
 `docs/HANDOVER.md`, then `docs/types-design.md` (Phase 7: overlays, applied
 types), then this. What was built differs from the plan below in a few
 places; see the "Phase N as built" sections.
@@ -640,6 +640,72 @@ to load it. An explicit request by the user through the agent is fine.
   lines are held at once); the first automatic DWARF load blocks opening
   the binary for that long; no Qt5Core-sized real PDB was available
   locally to time.
+
+## Phase 6 as built (2026-12-07)
+
+- **Source lines.** `DebugImport::files` and `lines` (rows by address;
+  line 0 = no source line), from the PDB's C13 line subsections (file
+  names through each module's checksums and the PDB string table;
+  0xfeefee / 0xf00f00 = no line; an end row after each contribution)
+  and from each DWARF unit's line table (absolute paths; end-of-sequence
+  rows). `finishLines` sorts and joins runs. `Session::sourceLineAt`.
+  Shown where the line changes: `; debuginfo.c:34` in the `disassemble`
+  tool, `src`/`srcPath` on `/api/disasm` instructions (a comment row in
+  the Disassembly pane), and `pseudoC.src` ("file.c:12" per line, from
+  the line's address, added when the lift is sent, so stored lifts need
+  no new format) as a gutter in the Pseudo C tab. `debug_info` counts
+  the rows.
+- **Optimized locals.** `DebugImport::varLocs` ({lo, hi, name, where}):
+  variables and parameters in a register, from DWARF location lists and
+  single `DW_OP_reg`/`DW_OP_regx` locations (over the enclosing scope)
+  and from PDB `S_LOCAL` + `S_DEFRANGE_REGISTER` (less its gaps).
+  Register names by arch (DWARF numbering; CodeView through
+  `getRegisterNames`); 32-bit names for values of 4 bytes or less.
+  Shown where a range starts: `; head in rdi, it in rdi, limit in esi`
+  (`Session::registerVarsAt`, `regVars` on `/api/disasm`, a row in the
+  pane). A DWARF location list now gives a stack home when every memory
+  entry is the same slot and no entry is a register (the PDB rule of
+  phase 4). Not done: register variables named in the pseudo C (the
+  optimized LLVM IR keeps no register identity), variables of inlined
+  code.
+- **Split DWARF.** Each skeleton unit (DWARF 5 `DW_AT_dwo_name` or the
+  GNU attribute) is replaced by its .dwo unit: `<debug file or
+  binary>.dwp` when present, else `DW_AT_comp_dir/DW_AT_dwo_name`, else
+  the .dwo's file name beside the binary; LLVM checks the DWO id.
+  Missing ones are a warning ("1 of 1 split units not found (x.dwo): put
+  the .dwo files or the .dwp beside the binary"); the source says
+  "+ 1 .dwo" or "+ x.so.dwp". Clang gives split subprograms
+  `DW_AT_ranges` instead of low/high pc: functions take their first
+  range (`entryRange`). `DebugImport::inputs` records the .dwo/.dwp
+  places with their stamps; a cached import is used only while they are
+  the same (a .dwo or .dwp added later is read).
+- **Downloads (opt-in).** Only with `--symbol-server=URL` (PDB:
+  `URL/name.pdb/KEY/name.pdb`) or `--debuginfod=URL` (`env`:
+  `DEBUGINFOD_URLS`; `URL/buildid/ID/debuginfo`), into `--download-dir`
+  (default `~/.cache/kraftwerk/debug`) in the symsrv and `.build-id`
+  layouts, which the locator then searches (`debugDownloads`,
+  `Session::downloadDebugInfo`). The file is fetched to `.part`, checked
+  against the binary (GUID/age, build id) and only then kept and loaded.
+  The HTTP client is the server's (httplib; curl for https in builds
+  without OpenSSL), passed in as `DebugOptions::fetch`. Triggered only on
+  request: Studio's Download button (the dialog lists the URLs),
+  `POST /api/debuginfo/download` (the load job), and the agent tool
+  `download_debug_info`, which needs `user_asked`. `debug_info` lists
+  "can download: URL". Not done: compressed `.pd_` (CAB) files from
+  symbol servers, `file.ptr` redirections, authentication.
+- Cache: `kDebugImportFormat` 3 (lines, register ranges, inputs). Bump it
+  whenever a converter's output changes: the key has the Kraftwerk
+  version, not the build.
+- Timing on the phase 5 program: PDB 1.9 s cold, 0.27 s cached (390k
+  line rows); DWARF 1.8 s / 0.29 s (300k rows).
+- Tests (our own C files only): `debuginfo-lines.test` (PE and ELF,
+  cached), `debuginfo-optimized.test` (`Inputs/optimized.c` at -O2, PE
+  and ELF), `debuginfo-split.test` (.dwo beside, cached, missing, moved
+  with the binary, .dwp), `debuginfo-download.test` (a local HTTP
+  server, `Inputs/serve.py`: nothing offered without a server, the
+  agent must ask, 404, another build's file refused, the PDB stored and
+  found again, DWARF by build id). Fixed on the way: a dangling `else`
+  in the `S_FRAMEPROC` case.
 
 ## Open points to settle while implementing
 

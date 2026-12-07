@@ -1,0 +1,33 @@
+# Debug info, phase 6 (docs/debuginfo-design.md): split DWARF. The binary
+# keeps skeleton units; names, types and stack variables come from the
+# .dwo files (at DW_AT_comp_dir + DW_AT_dwo_name, or beside the binary)
+# or from <binary>.dwp. LLVM checks each unit's DWO id.
+# RUN: rm -rf %t && mkdir -p %t/b %t/moved %t/elsewhere
+# RUN: clang --target=x86_64-linux-gnu -O1 -g -gsplit-dwarf -fPIC -fno-stack-protector -fvisibility=hidden -c %S/../Inputs/debuginfo.c -o %t/b/x.o
+# RUN: clang --target=x86_64-linux-gnu -shared -nostdlib -fuse-ld=lld %t/b/x.o -o %t/b/x.so
+
+# The .dwo where the compiler wrote it.
+# RUN: kraftwerk-server %t/b/x.so --tool=debug_info | FileCheck %s --check-prefix=DWO
+# DWO: loaded: DWARF: {{.*}}x.so + 1 .dwo: 7 functions, 2 globals{{$}}
+# DWO: source lines:
+# RUN: kraftwerk-server %t/b/x.so --tool=debug_info | FileCheck %s --check-prefix=CACHED
+# CACHED: 7 functions, 2 globals (from the project's cache)
+# RUN: kraftwerk-server %t/b/x.so --tool=lift --tool-args='{"addr":"use_scalars","view":"c"}' | FileCheck %s --check-prefix=LIFT
+# LIFT: int use_scalars(int i) {
+# LIFT: int n; // at stack
+# LIFT: touch(&n, &p);
+
+# The .dwo gone: said so, and the cached import is not used.
+# RUN: mv %t/b/x.dwo %t/elsewhere/x.dwo
+# RUN: kraftwerk-server %t/b/x.so --tool=debug_info | FileCheck %s --check-prefix=MISSING
+# MISSING: loaded: DWARF: {{.*}}x.so: 0 functions, 0 globals{{$}}
+# MISSING: warning: 1 of 1 split units not found ({{.*}}x.dwo): put the .dwo files or the .dwp beside the binary
+
+# The binary moved together with its .dwo.
+# RUN: cp %t/b/x.so %t/elsewhere/x.dwo %t/moved/
+# RUN: kraftwerk-server %t/moved/x.so --tool=debug_info | FileCheck %s --check-prefix=DWO
+
+# A .dwp beside the binary.
+# RUN: llvm-dwp %t/elsewhere/x.dwo -o %t/b/x.so.dwp
+# RUN: kraftwerk-server %t/b/x.so --tool=debug_info | FileCheck %s --check-prefix=DWP
+# DWP: loaded: DWARF: {{.*}}x.so + {{.*}}x.so.dwp: 7 functions, 2 globals{{$}}

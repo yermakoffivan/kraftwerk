@@ -1,0 +1,26 @@
+# Debug info, phase 6 (docs/debuginfo-design.md): source lines from the
+# PDB's C13 line tables and from .debug_line, as comments in the listing
+# where the line changes. Line numbers are those of Inputs/debuginfo.c.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x.obj /out:%t/x.exe /pdb:%t/x.pdb
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=debug_info | FileCheck %s --check-prefix=STATUS
+# STATUS: source lines: {{[0-9]+}} rows in 1 files
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=disassemble --tool-args='{"addr":"use_scalars","count":12}' | FileCheck %s --check-prefix=LIST
+# A cached reopen keeps the lines.
+# RUN: kraftwerk-server %t/x.exe --debug-info=auto --tool=disassemble --tool-args='{"addr":"use_scalars","count":12}' | FileCheck %s --check-prefix=LIST
+
+# LIST:      use_scalars:
+# LIST-NEXT:   ; debuginfo.c:34
+# The parameter in its register (optimized-locals part of phase 6).
+# LIST-NEXT:   ; i in e{{[a-z]+}}
+# LIST-NEXT:   0x{{[0-9a-f]+}}  sub rsp
+# LIST-NEXT:   ; debuginfo.c:35
+# LIST-NEXT:   0x{{[0-9a-f]+}}  mov dword ptr
+# LIST-NEXT:   ; debuginfo.c:36
+# LIST:        ; debuginfo.c:37
+# LIST-NEXT:   0x{{[0-9a-f]+}}  call {{.*}}touch
+# LIST-NEXT:   ; debuginfo.c:38
+
+# RUN: clang --target=x86_64-linux-gnu -O1 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/debuginfo.c -o %t/x.so
+# RUN: kraftwerk-server %t/x.so --tool=disassemble --tool-args='{"addr":"use_scalars","count":12}' | FileCheck %s --check-prefix=LIST

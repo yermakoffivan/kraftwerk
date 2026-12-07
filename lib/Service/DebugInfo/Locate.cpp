@@ -352,6 +352,30 @@ const DebugCandidate *DebugLocation::candidate(StringRef path) const {
   return nullptr;
 }
 
+std::vector<DebugDownload> service::debugDownloads(const DebugLocation &loc,
+                                                   const std::vector<std::string> &symbolServers,
+                                                   const std::vector<std::string> &debuginfodServers,
+                                                   StringRef dir) {
+  std::vector<DebugDownload> out;
+  auto url = [](StringRef server, const std::string &rest) {
+    return server.rtrim('/').str() + "/" + rest;
+  };
+  if (loc.kind == DebugLocation::Kind::Pdb && !loc.guid.empty()) {
+    std::string base = baseName(loc.pdbPath).str();
+    if (base.empty())
+      return out;
+    std::string key = pdbStoreKey(loc);
+    for (const std::string &s : symbolServers)
+      out.push_back({url(s, base + "/" + key + "/" + base), pathJoin(dir, base, key, base)});
+  } else if (loc.kind == DebugLocation::Kind::Dwarf && loc.buildId.size() > 2) {
+    for (const std::string &s : debuginfodServers)
+      out.push_back({url(s, "buildid/" + loc.buildId + "/debuginfo"),
+                     pathJoin(dir, ".build-id", loc.buildId.substr(0, 2),
+                              loc.buildId.substr(2) + ".debug")});
+  }
+  return out;
+}
+
 std::string service::pdbStoreKey(const DebugLocation &loc) {
   std::string k;
   for (char ch : loc.guid)

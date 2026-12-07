@@ -15,6 +15,12 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/DebugInfo/CodeView/CVTypeVisitor.h"
+#include "llvm/DebugInfo/CodeView/DebugChecksumsSubsection.h"
+#include "llvm/DebugInfo/CodeView/DebugLinesSubsection.h"
+#include "llvm/ADT/Enum.h"
+#include "llvm/DebugInfo/CodeView/EnumTables.h"
+#include "llvm/DebugInfo/CodeView/Line.h"
+#include "llvm/DebugInfo/PDB/Native/PDBStringTable.h"
 #include "llvm/DebugInfo/CodeView/LazyRandomTypeCollection.h"
 #include "llvm/DebugInfo/CodeView/SymbolDeserializer.h"
 #include "llvm/DebugInfo/CodeView/TypeDeserializer.h"
@@ -752,6 +758,76 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
       sink.addApplied("global:" + utohexstr(a, true),
                       json::Object{{"type", types->type(data.Type)}, {"var", data.Name.str()}});
   };
+  // Source lines: C13 line subsections of each module, file names
+  // through its checksums and the PDB's string table.
+  pdb::PDBStringTable *strings = nullptr;
+  if (auto st = file.getStringTable())
+    strings = &*st;
+  else
+    consumeError(st.takeError());
+  dbg::FileTable fileIndex{imp, {}};
+  auto readLines = [&](const pdb::ModuleDebugStreamRef &mod) {
+    if (!strings || !mod.hasDebugSubsections())
+      return;
+    auto sums = mod.findChecksumsSubsection();
+    if (!sums) {
+      consumeError(sums.takeError());
+      return;
+    }
+    std::map<uint32_t, uint32_t> fileOf; // checksum offset -> files index
+    auto fileFor = [&](uint32_t nameIndex) -> std::optional<uint32_t> {
+      if (auto it = fileOf.find(nameIndex); it != fileOf.end())
+        return it->second;
+      auto e = sums->getArray().at(nameIndex);
+      if (e == sums->getArray().end())
+        return std::nullopt;
+      auto name = strings->getStringForID(e->FileNameOffset);
+      if (!name) {
+        consumeError(name.takeError());
+        return std::nullopt;
+      }
+      return fileOf[nameIndex] = fileIndex(*name);
+    };
+    for (const DebugSubsectionRecord &ss : mod.subsections()) {
+      if (ss.kind() != DebugSubsectionKind::Lines)
+        continue;
+      DebugLinesSubsectionRef lines;
+      if (Error e = lines.initialize(BinaryStreamReader(ss.getRecordData()))) {
+        consumeError(std::move(e));
+        continue;
+      }
+      const LineFragmentHeader *h = lines.header();
+      auto base = r.address(h->RelocSegment, h->RelocOffset);
+      if (!base)
+        continue;
+      for (const LineColumnEntry &block : lines) {
+        auto f = fileFor(block.NameIndex);
+        if (!f)
+          continue;
+        for (const LineNumberEntry &ln : block.LineNumbers) {
+          uint32_t line = LineInfo(ln.Flags).getStartLine();
+          // 0xfeefee / 0xf00f00: compiler-made code without a source line.
+          if (line == 0xfeefee || line == 0xf00f00)
+            line = 0;
+          imp.lines.push_back({*base + ln.Offset, *f, line});
+        }
+      }
+      imp.lines.push_back({*base + h->CodeSize, 0, 0});
+    }
+  };
+  // CodeView register names ("edi", "xmm0") for the image's CPU.
+  CPUType regCpu = image.arch() == BinaryImage::Arch::X86_32  ? CPUType::Intel80386
+                   : image.arch() == BinaryImage::Arch::AArch64 ? CPUType::ARM64
+                                                               : CPUType::X64;
+  auto regNames = getRegisterNames(regCpu);
+  auto regName = [&](uint16_t reg) {
+    std::string n = regNames.toString(reg).str();
+    if (n.empty())
+      return "reg" + std::to_string(reg);
+    if (auto u = n.find('_'); u != std::string::npos && n.substr(0, u).find_first_of("0123456789") != std::string::npos)
+      n = n.substr(u + 1); // "AMD64_R8D" -> "R8D"; "ARM64_X0" -> "X0"
+    return StringRef(n).lower();
+  };
   const pdb::DbiModuleList &mods = dbi->modules();
   if (progress)
     progress->setPhase("modules", mods.getModuleCount());
@@ -797,6 +873,9 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
     };
     std::optional<Proc> proc;
     auto inBody = [&] { return proc && depth >= 1 && inlineDepth == 0; };
+    // The last S_LOCAL (variable or parameter) and its type's size, for
+    // the register ranges after it.
+    std::optional<std::pair<std::string, uint64_t>> lastLocal;
     // A stack variable's home from one more S_DEFRANGE_*: the same each
     // time, or none.
     auto range = [&](uint16_t reg, int64_t off) {
@@ -902,16 +981,20 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
         }
         break;
       case S_FRAMEPROC:
-        if (proc && depth == 1)
+        if (proc && depth == 1) {
           if (auto f = SymbolDeserializer::deserializeAs<FrameProcSym>(sym))
             proc->frame = *f;
           else
             consumeError(f.takeError());
+        }
         break;
       case S_LOCAL:
         if (proc)
           proc->pendingLocal = false;
+        lastLocal.reset();
         if (auto l = SymbolDeserializer::deserializeAs<LocalSym>(sym)) {
+          if (inBody())
+            lastLocal = {l->Name.str(), 0};
           bool param = (l->Flags & LocalSymFlags::IsParameter) != LocalSymFlags::None;
           if (proc && depth == 1 && param)
             proc->params.push_back({l->Name.str(), l->Type});
@@ -944,6 +1027,30 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
         }
         break;
       case S_DEFRANGE_REGISTER:
+        // Lives in a register over a range, less its gaps (optimized code).
+        if (inBody() && lastLocal) {
+          if (auto d = SymbolDeserializer::deserializeAs<DefRangeRegisterSym>(sym)) {
+            std::string where = regName(d->Hdr.Register);
+            if (auto lo = r.address(d->Range.ISectStart, d->Range.OffsetStart)) {
+              uint64_t from = *lo, end = *lo + d->Range.Range;
+              std::vector<LocalVariableAddrGap> gaps(d->Gaps.begin(), d->Gaps.end());
+              llvm::sort(gaps, [](const auto &a, const auto &b) { return a.GapStartOffset < b.GapStartOffset; });
+              for (const LocalVariableAddrGap &g : gaps) {
+                uint64_t gs = *lo + g.GapStartOffset;
+                if (gs > from)
+                  imp.varLocs.push_back({from, gs, lastLocal->first, where});
+                from = std::max(from, gs + g.Range);
+              }
+              if (end > from)
+                imp.varLocs.push_back({from, end, lastLocal->first, where});
+            }
+          } else {
+            consumeError(d.takeError());
+          }
+        }
+        if (inBody() && proc->pendingLocal && !proc->vars.empty())
+          proc->vars.back().conflict = true;
+        break;
       case S_DEFRANGE_SUBFIELD_REGISTER:
       case S_DEFRANGE_SUBFIELD:
       case S_DEFRANGE:
@@ -952,6 +1059,7 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
           proc->vars.back().conflict = true;
         break;
       case S_REGREL32:
+        lastLocal.reset();
         if (proc)
           proc->pendingLocal = false;
         if (auto l = SymbolDeserializer::deserializeAs<RegRelativeSym>(sym)) {
@@ -964,6 +1072,7 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
         }
         break;
       case S_BPREL32:
+        lastLocal.reset();
         if (proc)
           proc->pendingLocal = false;
         if (auto l = SymbolDeserializer::deserializeAs<BPRelativeSym>(sym)) {
@@ -1003,6 +1112,7 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
     }
     if (hadError)
       imp.warnings.push_back("module " + desc.getModuleName().str() + ": malformed symbol records");
+    readLines(mod);
   }
   for (const DataSym &data : globalData) {
     auto a = r.address(data.Segment, data.DataOffset);

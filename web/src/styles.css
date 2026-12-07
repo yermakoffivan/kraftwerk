@@ -303,6 +303,8 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .d-cmt { color: var(--comment); }
 .d-arg { color: var(--type); opacity: 0.9; }
 .d-label { color: var(--label); font-weight: 600; }
+.d-src { color: var(--comment, #6a9955); font-style: italic; }
+.cm-host .cm-src-gutter .cm-gutterElement { padding: 0 6px; opacity: 0.75; font-style: italic; }
 .d-func-head { color: var(--comment); }
 .d-sep { color: var(--border); }
 .d-lifted { color: var(--ok); }

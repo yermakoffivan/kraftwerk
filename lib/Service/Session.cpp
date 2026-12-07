@@ -402,13 +402,7 @@ void Session::storeLift(const std::string &key, uint64_t addr,
   sqlite3_finalize(st);
 }
 
-std::string Session::fileStamp(const std::string &path) {
-  llvm::sys::fs::file_status stat;
-  if (llvm::sys::fs::status(path, stat))
-    return std::string();
-  return std::to_string(stat.getSize()) + ":" +
-         std::to_string(stat.getLastModificationTime().time_since_epoch().count());
-}
+std::string Session::fileStamp(const std::string &path) { return service::fileStamp(path); }
 
 std::optional<std::string> Session::cachedDebugImport(const std::string &identity,
                                                       const std::string &key) const {
